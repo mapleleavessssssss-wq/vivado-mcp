@@ -1,5 +1,5 @@
 """违例路径模式嗅探器 —— 从 ``REPORT_VIOLATING_PATHS`` Tcl 脚本输出
-解析单条违例路径,并按 5 种模式给出中文修复建议。
+解析单条违例路径,并按 6 种模式给出中文修复建议。
 
 该模块从 ``timing_parser.py`` 拆出,只关心"违例路径深度分析"这一职责:
 ``TimingReport`` 表格分析仍在 ``timing_parser.py``,两者通过
@@ -8,9 +8,10 @@
 模式优先级(高→低):
     1. CDC          跨时钟域 → 加同步器或 false_path
     2. IO_UNREGISTERED  起/止点是顶层端口 → 加 IOB 寄存器
-    3. HIGH_FANOUT  route 延迟 >= 3x logic 延迟 → max_fanout/物理约束
-    4. LONG_COMBO   levels > 15 或 logic >= 2x route → 切流水线寄存器
-    5. UNKNOWN      兜底
+    3. CLOCK_SKEW   时钟偏斜是违例主因 → 查时钟关系/时钟缓冲/约束
+    4. HIGH_FANOUT  route 延迟 >= 3x logic 延迟 → max_fanout/物理约束
+    5. LONG_COMBO   levels > 15 或 logic >= 2x route → 切流水线寄存器
+    6. UNKNOWN      兜底
 """
 
 from __future__ import annotations
@@ -41,6 +42,12 @@ _BLOCK_START_RE = re.compile(r"VMCP_PATH_START:type=(setup|hold)")
 _BLOCK_END_RE = re.compile(r"VMCP_PATH_END:type=(setup|hold)")
 _BLOCK_ERR_RE = re.compile(r"VMCP_PATH_ERROR:(setup|hold)\|(.+)")
 
+# CLOCK_SKEW 的门槛。UG949 "Reducing Clock Skew":同一时钟内的偏斜通常小于 0.3 ns,
+# 平衡的同步时钟之间小于 0.5 ns;不到 0.5 ns 就当作正常时钟树,不归因给偏斜。
+_SKEW_MIN_NS = 0.5
+# 不利偏斜至少要占违例量(|slack|)的这个比例,才算主因
+_SKEW_MIN_SHARE = 0.5
+
 
 @dataclass(frozen=True)
 class ViolatingPath:
@@ -60,7 +67,7 @@ class ViolatingPath:
     end_clock: str  # 捕获端时钟名
     logic_delay: float  # ns, 组合逻辑延迟
     route_delay: float  # ns, 走线延迟
-    clock_skew: float  # ns, 可正可负
+    clock_skew: float  # ns, 目的端 - 源端时钟延迟;负值让 setup 变差,正值让 hold 变差
     levels: int  # 逻辑层级数
     type: str  # "setup" 或 "hold"
 
@@ -231,18 +238,33 @@ def parse_violating_paths(output: str) -> list[ViolatingPath]:
     return paths
 
 
+def _is_skew_dominant(path: ViolatingPath) -> bool:
+    """判断时钟偏斜是否为违例主因。
+
+    setup slack 里偏斜是加项,负偏斜有害;hold slack 里是减项,正偏斜有害。
+    setup 的 logic/route 延迟同样消耗余量,所以偏斜还要是三者中最大的一项;
+    hold 的数据延迟越长越好,不参与比较。报告里没有偏斜时值为 0,不会命中。
+    """
+    harmful = path.clock_skew if path.type == "hold" else -path.clock_skew
+    if harmful < _SKEW_MIN_NS or harmful < _SKEW_MIN_SHARE * abs(path.slack):
+        return False
+    return path.type == "hold" or harmful >= max(path.logic_delay, path.route_delay)
+
+
 def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
     """嗅探违例路径的模式,返回 (pattern_tag, 中文修复建议)。
 
     模式(按优先级从高到低):
     - CDC          跨时钟域 → 加同步器或 false_path
     - IO_UNREGISTERED  起/止点是顶层端口 → 加 IOB 寄存器
+    - CLOCK_SKEW   时钟偏斜是违例主因 → 查时钟关系/时钟缓冲/约束
     - HIGH_FANOUT  route 延迟 >= 3x logic 延迟 → max_fanout/物理约束
     - LONG_COMBO   levels > 15 或 logic >= 2x route → 切流水线寄存器
     - UNKNOWN      兜底
 
     规则按优先级排序:CDC 最优先(正确性问题),然后 IO(物理约束),
-    再判断 fanout vs combo(走线 vs 组合)。
+    再判断偏斜,最后是 fanout vs combo(走线 vs 组合)。
+    偏斜排在 IO 之后:端口一侧没有时钟树,IO 路径的偏斜天然很大,不代表时钟有问题。
     """
     # 1. CDC - 跨时钟域
     if (
@@ -273,7 +295,24 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
         )
         return (tag, advice)
 
-    # 3. HIGH_FANOUT - route 延迟远大于 logic 延迟
+    # 3. CLOCK_SKEW - 偏斜是违例主因,改走线或组合逻辑解决不了
+    if _is_skew_dominant(path):
+        tag = "CLOCK_SKEW"
+        delay_type = "min" if path.type == "hold" else "max"
+        advice = (
+            f"时钟偏斜({path.clock_skew:+.3f} ns)是这条违例的主要来源,"
+            "先处理时钟,再看走线和组合逻辑。"
+            f"建议先用 `report_timing -from {{{path.startpoint}}} -to {{{path.endpoint}}} "
+            f"-delay_type {delay_type} -path_type full_clock_expanded` 对比两端的时钟路径,然后检查:"
+            "时钟关系(`report_clock_interaction`);"
+            "时钟缓冲(`report_clock_utilization`,看两端是否都走全局时钟网络,"
+            "有没有缺 BUFG、BUFG 级联或用逻辑产生的时钟);"
+            "约束(`create_clock` / `create_generated_clock` 的定义点和分频关系是否正确)。"
+            "布局前的偏斜只是估算,以布线后的报告为准。"
+        )
+        return (tag, advice)
+
+    # 4. HIGH_FANOUT - route 延迟远大于 logic 延迟
     if path.logic_delay > 0 and path.route_delay >= 3 * path.logic_delay:
         tag = "HIGH_FANOUT"
         advice = (
@@ -284,7 +323,7 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
         )
         return (tag, advice)
 
-    # 4. LONG_COMBO - 逻辑层级过深或组合延迟占主导
+    # 5. LONG_COMBO - 逻辑层级过深或组合延迟占主导
     if path.levels > 15 or (path.route_delay > 0 and path.logic_delay >= 2 * path.route_delay):
         tag = "LONG_COMBO"
         advice = (
@@ -295,7 +334,7 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
         )
         return (tag, advice)
 
-    # 5. 兜底
+    # 6. 兜底
     tag = "UNKNOWN"
     advice = (
         f"未匹配到常见模式。可先用 `report_timing -from {{{path.startpoint}}} "

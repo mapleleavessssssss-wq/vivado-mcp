@@ -75,22 +75,27 @@ AI:  [get_timing_report]
        Hold   WHS = +0.015 ns  THS = 0.000 ns
 
      --- 违例路径 Top 10 ---
-       [1] SETUP slack -9.247 ns  [HIGH_FANOUT]
+       [1] SETUP slack -9.247 ns  [CLOCK_SKEW]
            起点: .../xdma_0/.../tready_thrtl_reg/C
            终点: .../pcie_7x_i/pcie_block_i/CFGPMTURNOFFOKN
            延迟分解: logic 0.309 ns  route 2.094 ns  skew -6.845 ns  levels=2
-           建议: 布线延迟(2.094 ns)远大于逻辑延迟(0.309 ns),通常是高扇出或跨芯片走线。
-                 先跑 `report_high_fanout_nets -fanout_greater_than 1000` 定位,
-                 然后对主干寄存器加 `set_property MAX_FANOUT 50 [get_cells <...>]`,
-                 或在综合阶段加 `-fanout_limit 50` 让工具自动复制寄存器。
+           建议: 时钟偏斜(-6.845 ns)是这条违例的主要来源,先处理时钟,再看走线和组合逻辑。
+                 建议先用 `report_timing -from {...} -to {...} -delay_type max
+                 -path_type full_clock_expanded` 对比两端的时钟路径,然后检查:
+                 时钟关系(`report_clock_interaction`);
+                 时钟缓冲(`report_clock_utilization`,看两端是否都走全局时钟网络,
+                 有没有缺 BUFG、BUFG 级联或用逻辑产生的时钟);
+                 约束(`create_clock` / `create_generated_clock` 的定义点和分频关系是否正确)。
+                 布局前的偏斜只是估算,以布线后的报告为准。
 
-       [2] SETUP slack -9.219 ns  [HIGH_FANOUT]
-           ...
+       [2] SETUP slack -9.219 ns  ...
 ```
 
-工具会把违例路径归为跨时钟域、高扇出、组合逻辑过长、IO 未打拍或未知，并给出对应的 Tcl 命令。
+工具会把违例路径归为跨时钟域、IO 未打拍、时钟偏斜、高扇出、组合逻辑过长或未知，并给出对应的 Tcl 命令。
 
-分类是一个起点，不是最终结论。以第一条路径为例，它的时钟偏斜（skew）达到 -6.845 ns，占了违例的大部分，而目前的分类只比较布线延迟和逻辑延迟。遇到这种情况，应该先检查时钟关系。
+以第一条路径为例，它的布线延迟是逻辑延迟的近 7 倍，看起来像高扇出。但时钟偏斜（skew）达到 -6.845 ns，占了违例的大部分，所以工具把它归为时钟偏斜，建议先检查时钟，而不是限制扇出。（路径数据来自当时的实机运行，分类和建议是用这些数据按现在的规则重新生成的。）
+
+分类是一个起点，不是最终结论。偏斜不到 0.5 ns、不到违例量的一半，或者（建立时间违例时）小于布线延迟或逻辑延迟，都不会归为时钟偏斜，这时仍然要看一眼延迟分解里的 skew。
 
 ## 5. 烧板前检查，然后下载
 

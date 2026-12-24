@@ -78,24 +78,30 @@ AI:  [get_timing_report]
        Hold   WHS = +0.015 ns  THS = 0.000 ns
 
      --- Top 10 failing paths ---
-       [1] SETUP slack -9.247 ns  [HIGH_FANOUT]
+       [1] SETUP slack -9.247 ns  [CLOCK_SKEW]
            From: .../xdma_0/.../tready_thrtl_reg/C
            To:   .../pcie_7x_i/pcie_block_i/CFGPMTURNOFFOKN
            Delay: logic 0.309 ns  route 2.094 ns  skew -6.845 ns  levels=2
-           Advice: The route delay (2.094 ns) is much larger than the logic delay
-                   (0.309 ns), which usually means high fanout or a route across the chip.
-                   Run `report_high_fanout_nets -fanout_greater_than 1000` to find the net,
-                   then set `set_property MAX_FANOUT 50 [get_cells <...>]` on the driving
-                   register, or add `-fanout_limit 50` in synthesis so that the tool
-                   duplicates the register for you.
+           Advice: Clock skew (-6.845 ns) is the main source of this violation. Fix the
+                   clocking first, then look at routing and logic.
+                   Run `report_timing -from {...} -to {...} -delay_type max
+                   -path_type full_clock_expanded` to compare the clock paths at both ends,
+                   then check:
+                   the clock relationship (`report_clock_interaction`);
+                   the clock buffers (`report_clock_utilization`: are both ends on the global
+                   clock network, is a BUFG missing or cascaded, is a clock made in logic);
+                   the constraints (are the `create_clock` / `create_generated_clock` source
+                   points and divide ratios correct).
+                   Skew is only an estimate before placement. Rely on the routed report.
 
-       [2] SETUP slack -9.219 ns  [HIGH_FANOUT]
-           ...
+       [2] SETUP slack -9.219 ns  ...
 ```
 
-The tool sorts failing paths into clock domain crossing, high fanout, too much logic, unregistered I/O or unknown, and gives matching Tcl commands.
+The tool sorts failing paths into clock domain crossing, unregistered I/O, clock skew, high fanout, too much logic or unknown, and gives matching Tcl commands.
 
-Treat the category as a starting point, not a verdict. The first path has a clock skew of -6.845 ns, which accounts for most of the violation, but the classification currently only compares route delay with logic delay. In a case like this, check the clock relationship first.
+Take the first path. Its route delay is nearly 7 times its logic delay, which looks like high fanout. But its clock skew is -6.845 ns, which accounts for most of the violation, so the tool files it under clock skew and tells you to check the clocks instead of limiting fanout. (The path data comes from the original run. The category and advice were regenerated from that data with the current rules.)
+
+Treat the category as a starting point, not a verdict. A path is not filed under clock skew if the skew is under 0.5 ns, is less than half of the violation or, for a setup violation, is smaller than the route delay or the logic delay. In those cases, still look at the skew value in the delay breakdown.
 
 ## 5. Check before programming, then program
 

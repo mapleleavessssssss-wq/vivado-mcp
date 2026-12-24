@@ -91,7 +91,7 @@ python -m pip install -e ".[dev]"
 | You can ask | What the assistant does |
 |---|---|
 | Implementation failed. What went wrong? | Finds the real error in the log and explains the cause and the fix |
-| Timing doesn't meet. What should I change? | Lists the worst paths, works out whether the cause is high fanout, a clock domain crossing, too much logic or unregistered I/O, and gives you the matching Tcl commands |
+| Timing doesn't meet. What should I change? | Lists the worst paths, works out whether the cause is clock skew, high fanout, a clock domain crossing, too much logic or unregistered I/O, and gives you the matching Tcl commands |
 | Did this change improve timing? | Compares setup, hold and pulse width with a result you saved earlier |
 | Is it safe to program the board? | Checks routing, timing and critical warnings, then answers ready, risky or blocked |
 | Check this XDC file | Finds pin conflicts, missing I/O standards and missing clock periods, and can fill in the last two. Vivado doesn't need to be open |

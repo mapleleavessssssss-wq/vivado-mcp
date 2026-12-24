@@ -525,6 +525,7 @@ class TestAnalyzePath:
 
     用 fixture 中 5 条路径分别验证 CDC / LONG_COMBO / IO_UNREGISTERED /
     HIGH_FANOUT / UNKNOWN 这 5 种 tag 都能命中,并且中文建议具体(含路径名)。
+    CLOCK_SKEW 见 TestClockSkewPattern。
     """
 
     def _by_slack(
@@ -595,6 +596,107 @@ class TestAnalyzePath:
         )
         tag, _ = analyze_path_pattern(p)
         assert tag == "CDC"
+
+
+class TestClockSkewPattern:
+    """CLOCK_SKEW:偏斜是违例主因时,不能再归为走线或组合逻辑问题。
+
+    Clock Path Skew = 目的端时钟延迟 - 源端时钟延迟:负值让 setup 变差,正值让 hold 变差。
+    """
+
+    def _path(self, **overrides) -> ViolatingPath:
+        """默认值取自 docs/EXAMPLES.md 里 XDMA 工程的真实路径。"""
+        fields = {
+            "slack": -9.247,
+            "startpoint": "xdma_0/tready_thrtl_reg/C",
+            "endpoint": "pcie_7x_i/pcie_block_i/CFGPMTURNOFFOKN",
+            "start_clock": "userclk2",
+            "end_clock": "userclk2",
+            "logic_delay": 0.309,
+            "route_delay": 2.094,
+            "clock_skew": -6.845,
+            "levels": 2,
+            "type": "setup",
+        }
+        return ViolatingPath(**{**fields, **overrides})
+
+    def test_real_xdma_path_is_clock_skew(self):
+        """真实路径:route >= 3x logic,但 9.247 ns 违例里有 6.845 ns 来自偏斜。"""
+        tag, advice = analyze_path_pattern(self._path())
+        assert tag == "CLOCK_SKEW"
+        assert "-6.845" in advice
+        # 先查时钟关系、时钟缓冲和约束,而不是限制扇出
+        assert "report_clock_interaction" in advice
+        assert "report_clock_utilization" in advice
+        assert "约束" in advice
+        assert "MAX_FANOUT" not in advice
+
+    def test_skew_beats_long_combo(self):
+        """levels 很深但偏斜仍是最大一项时,同样归为 CLOCK_SKEW。"""
+        tag, _ = analyze_path_pattern(self._path(levels=20))
+        assert tag == "CLOCK_SKEW"
+
+    def test_hold_violation_from_positive_skew(self):
+        """hold 看正偏斜;数据延迟越长 hold 越好,所以不和 route/logic 比大小。"""
+        tag, advice = analyze_path_pattern(self._path(
+            type="hold", slack=-0.700, logic_delay=0.200, route_delay=0.900, clock_skew=0.800,
+        ))
+        assert tag == "CLOCK_SKEW"
+        assert "+0.800" in advice
+
+    @pytest.mark.parametrize(("path_type", "skew"), [("setup", 6.845), ("hold", -6.845)])
+    def test_helpful_skew_is_not_blamed(self, path_type: str, skew: float):
+        """偏斜方向对该检查有利时,再大也不是违例原因。"""
+        tag, _ = analyze_path_pattern(self._path(type=path_type, clock_skew=skew))
+        assert tag == "HIGH_FANOUT"
+
+    @pytest.mark.parametrize("overrides", [
+        # 报告里没有 Clock Path Skew 行时解析为 0
+        pytest.param({"clock_skew": 0.0}, id="missing"),
+        # 占了大半违例,但 0.4 ns 属于正常时钟树的水平
+        pytest.param(
+            {"slack": -0.5, "clock_skew": -0.4, "logic_delay": 0.05, "route_delay": 0.3},
+            id="small",
+        ),
+        # 不到违例量的一半
+        pytest.param({"clock_skew": -4.0}, id="minor-share"),
+        # 偏斜不小,但走线延迟更大
+        pytest.param({"slack": -1.0, "clock_skew": -0.8}, id="route-dominates"),
+    ])
+    def test_minor_skew_keeps_old_result(self, overrides: dict):
+        """偏斜缺失、很小或不是最大的一项时,分类和以前一样。"""
+        tag, _ = analyze_path_pattern(self._path(**overrides))
+        assert tag == "HIGH_FANOUT"
+
+    def test_cdc_and_io_still_win(self):
+        """跨时钟域和端口路径的偏斜天然很大(端口一侧没有时钟树),仍按原类别报告。"""
+        assert analyze_path_pattern(self._path(end_clock="sys_clk"))[0] == "CDC"
+        assert analyze_path_pattern(self._path(endpoint="led[0]"))[0] == "IO_UNREGISTERED"
+
+    def test_parsed_report_shows_clock_skew(self):
+        """从 report_timing 原文解析到最终文本,标签和建议都正确。"""
+        raw = """\
+VMCP_PATH_START:type=setup
+Slack (VIOLATED) :        -9.247ns  (required time - arrival time)
+  Source:                 xdma_0/tready_thrtl_reg/C
+                            (rising edge-triggered cell FDRE clocked by userclk2  {rise@0.000ns})
+  Destination:            pcie_7x_i/pcie_block_i/CFGPMTURNOFFOKN
+                            (rising edge-triggered cell PCIE_2_1 clocked by userclk2  {rise@0.0ns})
+  Data Path Delay:        2.403ns  (logic 0.309ns (12.859%)  route 2.094ns (87.141%))
+  Logic Levels:           2  (LUT2=1 LUT6=1)
+  Clock Path Skew:        -6.845ns (DCD - SCD + CPR)
+VMCP_PATH_END:type=setup
+VMCP_PATH_DONE
+"""
+        summary = TimingSummary(
+            wns=-9.247, tns=-9.247, whs=0.015, ths=0.0,
+            failing_endpoints=1, total_endpoints=10, timing_met=False,
+        )
+        text = format_timing_report(
+            TimingReport(summary=summary, paths=[], violating_paths=parse_violating_paths(raw))
+        )
+        assert "[CLOCK_SKEW]" in text
+        assert "[HIGH_FANOUT]" not in text
 
 
 class TestFormatViolatingPaths:
