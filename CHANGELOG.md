@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.3.28] — 2026-12-24
+
 > 本版让 MCP 启动的 GUI 不再被已知弹窗卡住,Vivado 退出后能看到原因,
 > 并把仿真打印和真实进程信息交给 AI。没有新增 MCP 工具,TCP 协议和
 > `vivado_mcp_server.tcl` 不变,已安装的 `Vivado_init.tcl` 不用重装。
@@ -49,11 +51,13 @@
 - **中文路径警告只看 MCP 进程的目录**:现在检查 Vivado 的实际工作目录。
 - **超时后迟到的异常用户看不到**:日志级别从 debug 提到 warning。
 - `safe_tcl` 的 `args`、`set_wave_zoom` 的 `wcfg`、`set_wave_analog` 的 `min` / `max` 改为接受 null：之前 schema 公布 `"default": null`，客户端显式传回 null 却被参数校验拒绝。
+  （[#7](https://github.com/mapleleavessssssss-wq/vivado-mcp/pull/7)，[@vishalhabib99](https://github.com/vishalhabib99)）
 
 ### 文档
 
 - `run_tcl` 说明增加:task 里的 `$finish` 会弹窗;Tcl 8.5 没有 `lmap`;
   `create_bd_port` 没有 `-freq_hz`,用 `set_property CONFIG.FREQ_HZ`;仿真打印的获取方式。
+- README 新增贡献者名单，感谢所有提交代码和反馈问题的人。
 
 ## [0.3.27] — 2026-10-31
 

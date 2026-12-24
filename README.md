@@ -635,6 +635,19 @@ ruff check src/ tests/
 - [IP 调试实践手册](docs/IP_DEBUG_GUIDE.md) — PCIe GT 映射调试、XCI 配置对比等实战
 - [调试指南](docs/DIAGNOSTICS_GUIDE.md) — 时序对比、VCD 查询、Skills 与波形显示
 
+## 贡献者
+
+感谢每一位提交代码和反馈问题的人:
+
+| 贡献者 | 贡献 |
+|---|---|
+| [@czaozhiyuan](https://github.com/czaozhiyuan) | 兼容 Vivado 2018.x IPDEF-only IP 元数据([PR #1](https://github.com/mapleleavessssssss-wq/vivado-mcp/pull/1)) |
+| [@Sapient610](https://github.com/Sapient610) | 迁移到 MCP Python SDK 2.x([PR #3](https://github.com/mapleleavessssssss-wq/vivado-mcp/pull/3)) |
+| [@lingshuncangqiong](https://github.com/lingshuncangqiong) | GUI 启动日志增强([PR #5](https://github.com/mapleleavessssssss-wq/vivado-mcp/pull/5)) |
+| [@vishalhabib99](https://github.com/vishalhabib99) | 可选工具参数接受 null([PR #7](https://github.com/mapleleavessssssss-wq/vivado-mcp/pull/7)) |
+| [@SamZhu19921116](https://github.com/SamZhu19921116) | 反馈 GUI 模式 `launch_simulation` 失败([Issue #2](https://github.com/mapleleavessssssss-wq/vivado-mcp/issues/2)) |
+| [@xieshirley](https://github.com/xieshirley) | 反馈 GUI 启动失败并提供对照实验([Issue #6](https://github.com/mapleleavessssssss-wq/vivado-mcp/issues/6)) |
+
 ## 许可证
 
 [Apache License 2.0](LICENSE)
