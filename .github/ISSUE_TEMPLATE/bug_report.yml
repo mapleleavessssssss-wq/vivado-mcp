@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         感谢反馈!请尽量补全下方信息,**带 Vivado 实机日志的 issue 修复速度通常 >5 倍**。
-        如果你在用 Code Agent (Claude Code / Cursor / Cline 等),可以直接把这个模板贴给它,让它帮你填。
+        如果你在用 Code Agent (Claude Code / Codex 等),可以直接把这个模板贴给它,让它帮你填。
 
   - type: textarea
     id: doctor_report

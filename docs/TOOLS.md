@@ -168,7 +168,7 @@ vivado-mcp skills export ./fpga-skills --skill vivado-cdc-audit
 
 ```mermaid
 flowchart LR
-    Agent["Claude Code / Cursor / Codex"] -->|"MCP (stdio)"| MCP["vivado-mcp"]
+    Agent["Claude Code / Codex"] -->|"MCP (stdio)"| MCP["vivado-mcp"]
     MCP --> Tools["32 个工具"]
     MCP --> Prompts["11 个工作流 Prompt"]
     MCP --> Resources["2 个会话状态 Resource"]

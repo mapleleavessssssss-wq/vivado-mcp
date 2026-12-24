@@ -39,6 +39,25 @@
 - VCD 的日期或注释含 GBK 字符、无关的 real 信号为 `nan` 或 `inf` 时,仍可查询波形。
 - `parse_bit_header` 支持超过 10 MB 的 `.bit` 文件。文件不完整时会提示 `[WARN]`,缺少器件信息时直接报错。
 - 离线解析 `.xpr` 时,仿真顶层取自当前激活的仿真集。带 BOM 的 `.ltx` 文件也能读取。
+- Windows 上把输出重定向到文件、管道,或由 AI 助手运行命令时,`vivado-mcp install` 和 `uninstall`
+  不再因为代码页写不出 `✓`、`⚠` 而崩溃。以前改完 `Vivado_init.tcl` 才报错,看起来像是失败了;
+  检测到其他 MCP 产品时,还没写入就会中断。英文 Windows 上 `doctor` 和 `--help` 也有同样的问题。
+  现在写不出的字符显示为 `?`。
+- `vivado-mcp install`、`uninstall` 和 `doctor --fix` 不再改坏 `Vivado_init.tcl` 里非 UTF-8 的内容。
+  中文 Windows 上这个文件常用 GBK 编码,以前安装一次,里面的中文注释和路径就会变成乱码。
+  如果已经受影响,可以从同目录的 `Vivado_init.tcl.vmcp_backup` 找回原内容。
+- Windows 上 vivado-mcp 装在含中文的目录里(例如用户名是中文)时,`vivado-mcp install` 写入的脚本
+  路径能被 Vivado 正确读取。以前 Vivado 会找不到脚本,无法用 `attach` 连接,而 `doctor` 仍显示正常。
+  任何系统上路径含 `$`、`[`、`{` 时也有同样的问题。受影响的用户请重新运行一次
+  `vivado-mcp doctor --fix`,其他用户不用重装。
+- `Vivado_init.tcl` 里的注入代码缺少结束标记时,`install`、`uninstall` 和 `doctor --fix` 不再改动文件,
+  并说明该补上哪一行。以前会把开始标记后面的内容全部删掉,包括用户自己写的。
+- `install`、`uninstall` 或 `doctor` 后面写的 Vivado 路径不对时会直接报错,`doctor --fix` 也不修改任何
+  文件。以前会改用自动找到的另一个 Vivado,并修改那个版本。
+- Windows 上没有权限写入 Vivado 目录、而且 `Vivado_init.tcl` 还不存在时,`vivado-mcp install` 会立刻提示
+  权限不足。以前会不停地重试,看起来像卡死。写入中途失败时也不再留下临时文件。
+- `vivado-mcp install --port` 只接受 1 到 65535,以前会把无效的端口写进 `Vivado_init.tcl`。
+  `doctor --port` 现在比较完整的端口号,以前装的是 9999 时,检查 999 也会显示正常。
 
 ### 文档
 
@@ -46,6 +65,7 @@
 - 这四个页面新增英文版(`*.en.md`),页面顶部可以切换语言。工具返回的内容仍是中文。
 - 实机示例里的时序违例改用新的 `CLOCK_SKEW` 分类和建议,并说明什么情况下不会归为时钟偏斜。
 - 文档测试同时检查中英文两套页面:工具表、数量、链接、语言切换和章节结构。
+- README 的手动配置只介绍 Claude Code 和 Codex,并说明其他支持 MCP stdio 的客户端怎么写。
 
 ## [0.3.29] — 2026-12-24
 

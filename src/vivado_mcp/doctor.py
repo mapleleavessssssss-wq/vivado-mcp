@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import re
 import socket
 import sys
 from dataclasses import asdict, dataclass
@@ -24,12 +25,17 @@ from vivado_mcp.config import find_vivado, get_vivado_version
 from vivado_mcp.install import (
     _BEGIN_MARK,
     _END_MARK,
+    _UNCLOSED_HINT,
     _atomic_write_text,
     _has_other_vendor_injection,
+    _has_unclosed_injection,
+    _require_valid_port,
+    _require_vivado_file,
     _resolve_init_tcl,
     install,
 )
 from vivado_mcp.vivado.gui_session import _locate_server_script, probe_vmcp_server
+from vivado_mcp.vivado.tcl_utils import to_tcl_script_path
 
 _SCHEMA_VERSION = 1
 _DEFAULT_PORT = 9999
@@ -393,6 +399,7 @@ def _collect_checks(
     init_tcl: Path | None = None
     init_content: str | None = None
     try:
+        _require_vivado_file(vivado_path)
         resolved_vivado = find_vivado(vivado_path)
         checks.append(
             _check(
@@ -424,14 +431,25 @@ def _collect_checks(
             init_content = (
                 init_tcl.read_text(encoding="utf-8", errors="replace") if init_tcl.is_file() else ""
             )
-            expected_script = _locate_server_script().as_posix()
+            expected_script = to_tcl_script_path(_locate_server_script())
             has_marks = _BEGIN_MARK in init_content and _END_MARK in init_content
             current = (
                 has_marks
-                and f"set ::VMCP_PORT_PREF {port}" in init_content
+                and re.search(rf"^set ::VMCP_PORT_PREF {port}\s*$", init_content, re.M)
                 and expected_script in init_content
             )
-            if current:
+            if _has_unclosed_injection(init_content):
+                checks.append(
+                    _check(
+                        "vivado_init_tcl",
+                        "warn",
+                        "vivado-mcp init Tcl 注入缺少结束标记，需要手动处理。",
+                        proposed_action=_UNCLOSED_HINT,
+                        path=str(init_tcl),
+                        port=port,
+                    )
+                )
+            elif current:
                 checks.append(
                     _check(
                         "vivado_init_tcl",
@@ -550,14 +568,18 @@ def run_doctor(
     home: Path | None = None,
 ) -> DoctorReport:
     """运行诊断，可选执行安全、可审计的有限修复。"""
-    if not 1 <= port <= 65535:
-        raise ValueError("port 必须在 1..65535 范围内")
+    _require_valid_port(port)
     if client not in {"all", "claude-code", "codex"}:
         raise ValueError("client 必须是 all、claude-code 或 codex")
     user_home = home if home is not None else Path.home()
     checks, resolved_vivado = _collect_checks(vivado_path, port, user_home)
     fixes: list[FixResult] = []
-    if fix:
+    if fix and vivado_path is not None and resolved_vivado is None:
+        # 路径写错时什么都不改，否则客户端配置里会缺少 VIVADO_PATH。
+        fixes.append(
+            FixResult("vivado_executable", "failed", "指定的 Vivado 路径无效，没有修改任何文件。")
+        )
+    elif fix:
         by_id = {item.id: item for item in checks}
         if by_id["vivado_init_tcl"].fixable and resolved_vivado:
             try:

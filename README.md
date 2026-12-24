@@ -15,7 +15,7 @@
 
 **vivado-mcp 让 AI 助手直接操作你电脑上的 Vivado。**
 
-装好以后，在 Claude Code、Codex 或 Cursor 里用平常说话的方式提要求就行。AI 会去跑综合和实现、分析时序、检查约束、把比特流下载到板子上。遇到报错，它会解释原因，并给出修改办法。
+装好以后，在 Claude Code 或 Codex 里用平常说话的方式提要求就行。AI 会去跑综合和实现、分析时序、检查约束、把比特流下载到板子上。遇到报错，它会解释原因，并给出修改办法。
 
 <p align="center">
   <img src="https://raw.githubusercontent.com/mapleleavessssssss-wq/vivado-mcp/main/docs/assets/demo.svg" width="860" alt="演示：AI 查出 Bank 内电平标准冲突，补齐约束后重跑，确认 3 条错误全部消除">
@@ -41,9 +41,9 @@ vivado-mcp doctor --fix
 如果 Vivado 打开了，AI 也报出了版本号，就说明一切正常。
 
 <details>
-<summary>使用 Cursor 或其他客户端（手动配置）</summary>
+<summary>手动配置</summary>
 
-Cursor 的配置文件是项目里的 `.cursor/mcp.json`，或用户目录下的 `~/.cursor/mcp.json`。Claude Code 的是 `~/.claude.json`。在 `mcpServers` 里加入：
+Claude Code 的配置文件是 `~/.claude.json`，在 `mcpServers` 里加入：
 
 ```json
 "vivado": {
@@ -66,6 +66,8 @@ args = ["-m", "vivado_mcp"]
 [mcp_servers.vivado.env]
 VIVADO_PATH = "D:/Xilinx/Vivado/2019.1/bin/vivado.bat"
 ```
+
+其他支持 MCP stdio 的客户端，参照同样的 `command`、`args` 和 `env` 来写就可以。
 
 - 把 `VIVADO_PATH` 改成你自己的路径。如果 Vivado 装在默认位置，或者它的 `bin` 目录已经在 `PATH` 里，可以省略这一项。
 - 如果电脑上有多个 Python，请把 `python` 换成安装了 vivado-mcp 的那个解释器的完整路径。

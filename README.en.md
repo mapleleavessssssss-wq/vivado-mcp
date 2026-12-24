@@ -15,7 +15,7 @@
 
 **vivado-mcp lets AI assistants work directly with the Vivado installed on your computer.**
 
-Once it is set up, ask for what you need in Claude Code, Codex or Cursor, in plain language. The assistant runs synthesis and implementation, analyzes timing, checks constraints and programs the board. When something fails, it explains the cause and suggests a fix.
+Once it is set up, ask for what you need in Claude Code or Codex, in plain language. The assistant runs synthesis and implementation, analyzes timing, checks constraints and programs the board. When something fails, it explains the cause and suggests a fix.
 
 > The tools return their results in Chinese. Your assistant reads them and answers in whatever language you use.
 
@@ -43,9 +43,9 @@ Then restart your AI assistant and tell it:
 If Vivado opens and the assistant reports the version, everything is working.
 
 <details>
-<summary>Using Cursor or another client (manual setup)</summary>
+<summary>Manual setup</summary>
 
-Cursor reads `.cursor/mcp.json` in your project, or `~/.cursor/mcp.json` in your home directory. Claude Code reads `~/.claude.json`. Add this under `mcpServers`:
+Claude Code reads `~/.claude.json`. Add this under `mcpServers`:
 
 ```json
 "vivado": {
@@ -68,6 +68,8 @@ args = ["-m", "vivado_mcp"]
 [mcp_servers.vivado.env]
 VIVADO_PATH = "D:/Xilinx/Vivado/2019.1/bin/vivado.bat"
 ```
+
+For any other client that supports MCP over stdio, use the same `command`, `args` and `env`.
 
 - Change `VIVADO_PATH` to your own path. You can leave it out if Vivado is in its default location or its `bin` directory is already on your `PATH`.
 - If you have several Python installations, replace `python` with the full path of the one that has vivado-mcp installed.

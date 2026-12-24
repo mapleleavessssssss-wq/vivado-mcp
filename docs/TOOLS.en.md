@@ -168,7 +168,7 @@ Exporting never overwrites files you have changed. Identical files are skipped, 
 
 ```mermaid
 flowchart LR
-    Agent["Claude Code / Cursor / Codex"] -->|"MCP (stdio)"| MCP["vivado-mcp"]
+    Agent["Claude Code / Codex"] -->|"MCP (stdio)"| MCP["vivado-mcp"]
     MCP --> Tools["32 tools"]
     MCP --> Prompts["11 workflow prompts"]
     MCP --> Resources["2 session resources"]

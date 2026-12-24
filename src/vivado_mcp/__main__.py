@@ -20,6 +20,11 @@ from vivado_mcp import __version__
 
 
 def main() -> None:
+    # Windows 上输出被重定向（管道、文件、AI 助手调用）时用系统代码页，GBK 没有 ✓ 和 ⚠，
+    # cp1252 没有中文。写不出的字符换成 ?，不能让命令做到一半崩溃。
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(
         prog="vivado-mcp",
         description="Vivado MCP Server — AI 驱动的 FPGA 开发助手。",
@@ -158,9 +163,6 @@ def main() -> None:
         if args.report:
             from vivado_mcp.issue_report import build_issue_report
 
-            # 日志尾部可能含当前代码页写不出的字符，重定向到文件时不能因此中断。
-            if hasattr(sys.stdout, "reconfigure"):
-                sys.stdout.reconfigure(errors="replace")
             print(build_issue_report(report))
             print("提示: 日志里可能还有工程路径或 IP 名称，发出去之前请看一眼。", file=sys.stderr)
             return  # 生成成功就是 0；环境有没有问题写在报告里
@@ -177,6 +179,9 @@ def main() -> None:
         except (FileNotFoundError, PermissionError, OSError) as e:
             print(f"[ERROR] {e}", file=sys.stderr)
             sys.exit(1)
+        except ValueError as e:
+            print(f"[ERROR] {e}", file=sys.stderr)
+            sys.exit(2)
         return
 
     if args.cmd == "uninstall":

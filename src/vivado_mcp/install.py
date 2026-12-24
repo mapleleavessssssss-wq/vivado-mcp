@@ -12,11 +12,12 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import tempfile
+import uuid
 from pathlib import Path
 
 from vivado_mcp.config import find_vivado
 from vivado_mcp.vivado.gui_session import _locate_server_script
+from vivado_mcp.vivado.tcl_utils import to_tcl_script_path
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +25,26 @@ logger = logging.getLogger(__name__)
 _BEGIN_MARK = "## ===== vivado-mcp injection begin ====="
 _END_MARK = "## ===== vivado-mcp injection end ====="
 
+_UNCLOSED_HINT = (
+    "请打开 Vivado_init.tcl，在 vivado-mcp 那段代码的最后一个 } 后面另起一行，"
+    f"补上：{_END_MARK}，然后重新运行。"
+)
+
 _BACKUP_SUFFIX = ".vmcp_backup"
+
+# Vivado 按系统编码读 init.tcl，中文 Windows 上用户写的内容常是 GBK。读写都用它，
+# 不是 UTF-8 的字节才能原样写回，不会变成乱码。
+_INIT_TCL_ERRORS = "surrogateescape"
 
 
 def _read_optional_bytes(path: Path) -> bytes | None:
     """读取文件原始字节；不存在时返回 ``None``。"""
     return path.read_bytes() if path.is_file() else None
+
+
+def _open_private(path: str, flags: int) -> int:
+    """新建只有本人能读写的文件；客户端配置里可能有密钥。"""
+    return os.open(path, flags, 0o600)
 
 
 def _atomic_write_text(
@@ -38,6 +53,7 @@ def _atomic_write_text(
     *,
     expected_bytes: bytes | None,
     backup_suffix: str = _BACKUP_SUFFIX,
+    errors: str = "strict",
 ) -> None:
     """校验原内容后，以同目录临时文件原子替换文本文件。
 
@@ -52,21 +68,16 @@ def _atomic_write_text(
     if expected_bytes is not None and not backup.exists():
         shutil.copy2(path, backup)
 
-    temp_path: Path | None = None
+    # 不用 tempfile：它在 Windows 上把没有写权限当成重名，会不停换名字重试，看起来像卡死。
+    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    handle = open(
+        temp_path, "x", encoding="utf-8", errors=errors, newline="", opener=_open_private
+    )
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            newline="",
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            dir=path.parent,
-            delete=False,
-        ) as handle:
+        with handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
-            temp_path = Path(handle.name)
 
         if path.exists():
             shutil.copymode(path, temp_path)
@@ -75,8 +86,21 @@ def _atomic_write_text(
             raise OSError(f"{path} 在修复期间发生变化，拒绝覆盖")
         os.replace(temp_path, path)
     finally:
-        if temp_path is not None and temp_path.exists():
-            temp_path.unlink()
+        temp_path.unlink(missing_ok=True)
+
+
+def _require_valid_port(port: int) -> None:
+    if not 1 <= port <= 65535:
+        raise ValueError("port 必须在 1..65535 范围内")
+
+
+def _require_vivado_file(vivado_path: str | None) -> None:
+    """明确给出的路径必须有效；``find_vivado`` 会改用自动找到的版本，可能改错对象。"""
+    if vivado_path is not None and not os.path.isfile(vivado_path):
+        raise FileNotFoundError(
+            "指定的 Vivado 路径无效，要写到可执行文件本身，例如 "
+            f"D:/Xilinx/Vivado/2019.1/bin/vivado.bat。收到的是：{vivado_path or '（空）'}"
+        )
 
 
 def _resolve_init_tcl(vivado_path: str | None) -> Path:
@@ -85,6 +109,7 @@ def _resolve_init_tcl(vivado_path: str | None) -> Path:
     Vivado 安装路径为 ``.../Vivado/<ver>/bin/vivado.bat``，
     ``init.tcl`` 在 ``.../Vivado/<ver>/scripts/Vivado_init.tcl``。
     """
+    _require_vivado_file(vivado_path)
     exe = Path(find_vivado(vivado_path)).resolve()
     # exe 形如 D:/Xilinx/Vivado/2019.1/bin/vivado.bat
     # 目标 init.tcl: D:/Xilinx/Vivado/2019.1/scripts/Vivado_init.tcl
@@ -100,14 +125,12 @@ def _build_injection_block(server_script: Path, port: int) -> str:
     - 用 ``-port`` 变量通过 ``set`` 传给 server 脚本（可选，脚本有默认值）
     - catch 保护：加载失败不阻断 Vivado 启动
     """
-    # 路径转正斜杠（Tcl 兼容 + 跨平台）
-    script_posix = server_script.as_posix()
     return (
         f"{_BEGIN_MARK}\n"
         f"## 由 `vivado-mcp install` 自动生成。如需删除请运行 `vivado-mcp uninstall`\n"
         f"## 或手动删除 begin/end 标记之间的所有行。\n"
         f"set ::VMCP_PORT_PREF {port}\n"
-        f'if {{[catch {{source "{script_posix}"}} __vmcp_err]}} {{\n'
+        f'if {{[catch {{source {to_tcl_script_path(server_script)}}} __vmcp_err]}} {{\n'
         f'    puts "vivado-mcp: init server load failed: $__vmcp_err"\n'
         f"}}\n"
         f"{_END_MARK}\n"
@@ -137,7 +160,9 @@ def install(vivado_path: str | None = None, port: int = 9999) -> None:
     Raises:
         FileNotFoundError: 无法定位 Vivado 安装或 server 脚本。
         PermissionError: 没有写 init.tcl 的权限（需管理员运行）。
+        ValueError: 端口不在 1..65535 范围内。
     """
+    _require_valid_port(port)
     init_tcl = _resolve_init_tcl(vivado_path)
     server_script = _locate_server_script()
 
@@ -150,10 +175,11 @@ def install(vivado_path: str | None = None, port: int = 9999) -> None:
 
     # 读取现有内容（不存在则空字符串）
     original_bytes = _read_optional_bytes(init_tcl)
-    content = original_bytes.decode("utf-8", errors="replace") if original_bytes else ""
+    content = original_bytes.decode("utf-8", errors=_INIT_TCL_ERRORS) if original_bytes else ""
 
     # 检测是否已注入
     if _BEGIN_MARK in content:
+        _require_closed_injection(init_tcl, content)
         print("已检测到旧的 vivado-mcp 注入，将替换为最新版本。")
         content = _remove_injection(content)
 
@@ -174,7 +200,9 @@ def install(vivado_path: str | None = None, port: int = 9999) -> None:
     backup_will_be_created = original_bytes is not None and not backup_path.exists()
 
     try:
-        _atomic_write_text(init_tcl, new_content, expected_bytes=original_bytes)
+        _atomic_write_text(
+            init_tcl, new_content, expected_bytes=original_bytes, errors=_INIT_TCL_ERRORS
+        )
     except PermissionError:
         raise PermissionError(
             f"无权限写入 {init_tcl}。请用管理员权限运行 `vivado-mcp install`，\n"
@@ -186,6 +214,27 @@ def install(vivado_path: str | None = None, port: int = 9999) -> None:
     print(f"✓ vivado-mcp 已成功注入 {init_tcl}")
     print("  下次启动 Vivado GUI 时会自动开启 TCP server。")
     print(f"  或在 MCP 里调用 start_session(mode='attach', port={port}) 连接。")
+
+
+def _has_unclosed_injection(content: str) -> bool:
+    """是否有开始标记找不到对应的结束标记；这时分不清后面哪些是用户自己的内容。"""
+    in_block = False
+    for line in content.splitlines():
+        if _BEGIN_MARK in line:
+            if in_block:
+                return True
+            in_block = True
+        elif _END_MARK in line:
+            in_block = False
+    return in_block
+
+
+def _require_closed_injection(init_tcl: Path, content: str) -> None:
+    """注入块不完整时报错，不修改文件。"""
+    if _has_unclosed_injection(content):
+        raise OSError(
+            f"{init_tcl} 里的 vivado-mcp 注入缺少结束标记，没有修改这个文件。\n{_UNCLOSED_HINT}"
+        )
 
 
 def _remove_injection(content: str) -> str:
@@ -213,6 +262,8 @@ def uninstall(vivado_path: str | None = None) -> None:
     try:
         init_tcl = _resolve_init_tcl(vivado_path)
     except FileNotFoundError as e:
+        if vivado_path is not None:
+            raise
         print(f"未找到 Vivado 安装: {e}")
         return
 
@@ -222,14 +273,17 @@ def uninstall(vivado_path: str | None = None) -> None:
 
     original_bytes = _read_optional_bytes(init_tcl)
     assert original_bytes is not None
-    content = original_bytes.decode("utf-8", errors="replace")
+    content = original_bytes.decode("utf-8", errors=_INIT_TCL_ERRORS)
     if _BEGIN_MARK not in content:
         print(f"{init_tcl} 中未发现 vivado-mcp 注入，无需操作。")
         return
 
+    _require_closed_injection(init_tcl, content)
     cleaned = _remove_injection(content).rstrip() + "\n"
     try:
-        _atomic_write_text(init_tcl, cleaned, expected_bytes=original_bytes)
+        _atomic_write_text(
+            init_tcl, cleaned, expected_bytes=original_bytes, errors=_INIT_TCL_ERRORS
+        )
     except PermissionError:
         raise PermissionError(
             f"无权限写入 {init_tcl}。请用管理员权限运行 `vivado-mcp uninstall`。"
