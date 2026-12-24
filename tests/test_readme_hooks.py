@@ -7,7 +7,7 @@
   - P2: 5 条 hook 的多行 python -c 在 Windows cmd 下 SyntaxError 静默失效
     (非 2 的非零退出码 = 非阻断错误,hook 等于没装)→ 全部改为单行分号串联。
 
-本文件直接从 docs/CLAUDE_CODE_HOOKS.md 提取 settings.json 片段,锁住三件事:
+本文件直接从中英文两份 docs/CLAUDE_CODE_HOOKS 提取 settings.json 片段,锁住三件事:
   1. 片段是合法 JSON;
   2. 每条 hook command 是单行(跨 cmd/bash 安全的前提);
   3. 每条命令喂 stdin JSON 实跑(shell=True,Windows 下即 cmd 语境),
@@ -24,16 +24,15 @@ from pathlib import Path
 
 import pytest
 
-HOOKS_DOC = Path(__file__).resolve().parent.parent / "docs" / "CLAUDE_CODE_HOOKS.md"
+DOCS = Path(__file__).resolve().parent.parent / "docs"
+HOOK_PAGES = ["CLAUDE_CODE_HOOKS.md", "CLAUDE_CODE_HOOKS.en.md"]
 
 
-def _extract_settings_snippet() -> dict:
-    """从 hook 文档的「可复制的 settings.json 片段」提取并解析 JSON。"""
-    text = HOOKS_DOC.read_text(encoding="utf-8")
-    m = re.search(
-        r"可复制的 settings\.json 片段.*?```json\n(.*?)\n```", text, re.DOTALL
-    )
-    assert m, "docs/CLAUDE_CODE_HOOKS.md 中找不到 settings.json 片段代码块"
+def _extract_settings_snippet(page: str) -> dict:
+    """从 hook 文档提取 settings.json 片段并解析 JSON。"""
+    text = (DOCS / page).read_text(encoding="utf-8")
+    m = re.search(r"```json\n(.*?)\n```", text, re.DOTALL)
+    assert m, f"docs/{page} 中找不到 settings.json 片段代码块"
     return json.loads(m.group(1))  # 不合法 JSON 直接抛错让测试红
 
 
@@ -65,16 +64,17 @@ def _run_hook(command: str, stdin_payload: dict, cwd: Path | None = None):
     )
 
 
-@pytest.fixture(scope="module")
-def hook_commands() -> dict[str, str]:
-    return _all_hook_commands(_extract_settings_snippet())
+@pytest.fixture(scope="module", params=HOOK_PAGES)
+def hook_commands(request) -> dict[str, str]:
+    return _all_hook_commands(_extract_settings_snippet(request.param))
 
 
 class TestSnippetShape:
     """片段本身的静态约束。"""
 
-    def test_snippet_is_valid_json(self):
-        snippet = _extract_settings_snippet()
+    @pytest.mark.parametrize("page", HOOK_PAGES)
+    def test_snippet_is_valid_json(self, page):
+        snippet = _extract_settings_snippet(page)
         assert "hooks" in snippet
 
     def test_expected_five_hooks_present(self, hook_commands):

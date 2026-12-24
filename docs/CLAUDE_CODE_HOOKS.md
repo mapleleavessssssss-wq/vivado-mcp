@@ -1,25 +1,26 @@
-# Claude Code Hook 配置示例
+# Claude Code Hook 配置
 
-[← 返回 README](../README.md)
+**简体中文** · [English](CLAUDE_CODE_HOOKS.en.md) · [← 返回 README](../README.md)
 
-> **注意**:`.claude/` 目录不随仓库 / PyPI 包分发,下面是一份**可选**的 hook 配置示例,
-> 复制到你自己项目的 `.claude/settings.json` 即可启用。hook 里 import 的
-> `vivado_mcp.analysis` 模块随 `pip install vivado-mcp` 一起装好,无需额外脚本。
-> 所有 hook 命令均为**单行** `python -c`(分号串联)——Windows cmd 与 bash 下都能直接执行,
-> 多行 `python -c` 在 cmd 下会 SyntaxError 静默失效,自行改写时请保持单行。
+Hook 是 Claude Code 在特定时刻自动运行的命令。配置以后，保存约束或代码时会自动检查，生成比特流之前会先征求你的同意。这些都是可选的，不配置也不影响使用。
 
-配好后 AI 不只会"被动应答",还能**主动守门**:
-
-| Hook | 触发事件 | 作用 |
+| Hook | 什么时候运行 | 作用 |
 |---|---|---|
-| `bitstream-guard` | AI 调 `generate_bitstream` 前 | 弹确认框(permissionDecision: ask):提醒先跑 `check_bitstream_readiness`,由你决定放行或拒绝,不会硬阻断流程 |
-| `xdc-lint` | 保存任意 `.xdc` 文件后 | 纯 Python 静态检查:PIN_CONFLICT / 漏 IOSTANDARD / create_clock 缺 -period 等,无需等综合 |
-| `verilog-lint` | 保存任意 `.v` / `.sv` 文件后 | 零依赖预检:module 名匹配文件名 / endmodule 存在 / 括号配对 |
-| `iverilog-check` | 保存任意 `.v` / `.sv` 文件后 | iverilog 或 verilator 语法+连接性检查,未装静默跳过,有 error 时阻断 |
-| `session-guard` | Claude 停下时 | 扫当前目录的 `vivado_pid*.str` 文件,提醒清理未关闭的 Vivado session。MCP 启动的实例默认写到独立工作目录,所以它只对退回继承目录的实例和手动打开的实例有意义 |
+| `bitstream-guard` | 生成比特流之前 | 弹出确认框，提醒你先运行 `check_bitstream_readiness`。是否继续由你决定 |
+| `xdc-lint` | 保存 `.xdc` 文件之后 | 检查引脚冲突、缺少电平标准、时钟缺少周期等问题 |
+| `verilog-lint` | 保存 `.v` 或 `.sv` 文件之后 | 检查模块名与文件名是否一致、有没有 `endmodule`、括号是否配对 |
+| `iverilog-check` | 保存 `.v` 或 `.sv` 文件之后 | 用 iverilog 或 verilator 检查语法和端口连接。没有安装时自动跳过 |
+| `session-guard` | Claude 停止工作时 | 发现当前目录里有残留的 `vivado_pid*.str` 文件时，提醒你关闭 Vivado 会话。由 AI 启动的 Vivado 通常使用单独的工作目录，所以它主要对你手动打开的 Vivado 有用 |
+
+## 配置方法
+
+1. 把下面的内容写入你自己项目的 `.claude/settings.json`。
+2. 用 Claude Code 打开这个项目。如果询问是否信任项目里的 Hook，选择信任。
+
+用到的检查代码已经随 `pip install vivado-mcp` 装好，不需要额外的脚本。
 
 <details>
-<summary>可复制的 settings.json 片段(点击展开)</summary>
+<summary>展开 settings.json 的完整内容</summary>
 
 ```json
 {
@@ -75,6 +76,7 @@
 
 </details>
 
-把片段写入你项目的 `.claude/settings.json` 后,Claude Code 打开该项目时会弹框:*"检测到项目配置了 hook,是否信任?"* — 选 **Yes** 即启用。
+## 修改和停用
 
-要禁用单个或全部:在 `.claude/settings.local.json`(个人本地文件,不进 git)写入 `{"hooks": {}}` 覆盖即可。
+- 自己修改命令时，请保持 `python -c` 写在一行里。在 Windows 的 cmd 中，换行会让命令出错，而且没有任何提示，看起来就像没有配置一样。
+- 想停用某一个 Hook，从 `settings.json` 里删掉对应的那一项即可。

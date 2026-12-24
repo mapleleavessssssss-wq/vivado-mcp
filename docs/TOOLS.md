@@ -1,188 +1,186 @@
-# 工具、工作流与命令行参考
+# 工具参考
 
-[← 返回 README](../README.md)
+**简体中文** · [English](TOOLS.en.md) · [← 返回 README](../README.md)
 
-**目录**：[工具列表](#工具列表) · [会话模式](#会话模式) · [工作流 Prompts](#工作流-prompts) · [CLI 参考](#cli-参考) · [架构](#架构)
+平时不需要记这些名字。直接说你想做什么，AI 会自己选工具。这一页用来查某个工具能做什么、有什么限制。
+
+**目录**：[工具列表](#工具列表) · [连接方式](#连接方式) · [工作流 Prompt](#工作流-prompt) · [命令行](#命令行) · [架构](#架构)
 
 ## 工具列表
 
-### 会话管理
-| 工具 | 说明 |
-|------|------|
-| `start_session` | 启动 Vivado 会话（gui/tcl/attach 三种模式） |
-| `stop_session` | 关闭指定会话:taskkill /T 递归杀进程树,只删本实例的 `vivado_pid<pid>.str`,专用工作目录再删 `.Xil/`,其他文件保留。attach 和 Vivado 意外退出后不删文件;对已退出的会话,清除它的退出记录 |
-| `list_sessions` | 列出所有会话,含工作目录、`vivado_pid`、`launcher_pid`、弹窗,以及已退出会话的退出诊断 |
+### 执行 Tcl
 
-### Tcl 执行（核心）
 | 工具 | 说明 |
-|------|------|
-| `run_tcl` | 执行任意 Vivado Tcl 命令——**AI 拼命令的主力** |
-| `safe_tcl` | 带参数模板，自动 Tcl 转义，路径含空格/中文/$ 时使用 |
+|---|---|
+| `run_tcl` | 执行任意 Vivado Tcl 命令。没有专门工具的操作都用它 |
+| `safe_tcl` | 执行带参数的 Tcl 模板，自动转义参数。路径里有空格、中文或 `$` 时用它 |
+
+功耗、DRC、时钟、方法学等报告没有专门的工具，用 `run_tcl("report_power -return_string")` 这样的写法即可。
+
+### 管理会话
+
+| 工具 | 说明 |
+|---|---|
+| `start_session` | 启动或连接 Vivado，见[连接方式](#连接方式) |
+| `stop_session` | 关闭会话，并结束由它启动的 Vivado 进程，只清理这个会话自己的临时文件。如果连接的是你自己打开的 Vivado，只断开连接，不会关闭它 |
+| `list_sessions` | 列出所有会话的工作目录、进程号和当前弹窗。已经退出的会话会附上退出原因 |
 
 ### 设计流程
+
 | 工具 | 说明 |
-|------|------|
-| `run_synthesis` | 运行综合，Python 轮询不阻塞，完成后自动 open_run + 诊断 |
-| `run_implementation` | 运行实现（布局布线） |
-| `get_run_progress` | 查 run 实时进度:Phase 序列 + log 尾部 + mtime,log 超 2 分钟不更新自动提示可能卡住 |
-| `generate_bitstream` | 生成比特流（默认前置 CRITICAL WARNING 安全检查） |
-| `program_device` | 编程 FPGA 设备（封装 open_hw_manager → connect → program） |
-
-### 新手引导 & 工程摸底
-| 工具 | 说明 |
-|------|------|
-| `get_next_suggestion` | 11 档决策表:没项目 → open/create,没顶层 → set_property TOP,综合完成 → run_implementation...每档附可执行命令 |
-| `get_project_info` | 一次拿齐项目摸底:名称/part/顶层/源文件/XDC/IP/runs 状态 |
-| `get_pre_commit_summary` | 生成 markdown 工程摘要直接贴 commit body:项目/时序 WNS+WHS/资源/CW/READY-WARN-BLOCK 门禁 |
-
-### 诊断(独家差异化)
-| 工具 | 说明 |
-|------|------|
-| `get_critical_warnings` | 提取并按 ID 分类 CRITICAL WARNING + ERROR,含 18 种已知 ID 的中文修复建议。`compare_with_last=True` 和上次快照对比。日志没有 ERROR 但 run 状态是 ERROR 时,再扫 runme.log 里的非标准报错(TclStackFree / segfault / 中文路径的 cmd 报错)。`run_name='sim_*'` 时读 xsim 日志;日志全空就生成仿真脚本并实际跑一遍编译,抓出真正的错误 |
-| `check_bitstream_readiness` | 烧板前一键 READY/WARN/BLOCK 综合判定 |
-| `verify_io_placement_tool` | 对比 XDC 约束（-dict/传统两种语法）与实际 IO 布局，GT 不匹配标为 CRITICAL |
-| `xdc_lint` | 纯 Python 静态 XDC 检查(PIN_CONFLICT / 漏 IOSTANDARD / DUPLICATE_PORT / CLOCK_NO_PERIOD / 跨文件冲突),不需 Vivado |
-| `xdc_auto_fix` | 自动补 IOSTANDARD + create_clock -period,dry_run 预览 + 板卡 profile(basys3/nexys-a7/arty-a7/zybo/kc705),不碰 PIN_CONFLICT |
-| `verilog_compile_check` | 用 iverilog / verilator 做语法 + 连接性检查,通常远快于完整 Vivado 综合。未装返回 SKIP + 安装指引,支持 Windows+scoop 路径自动发现 |
-
-### IP 调试
-| 工具 | 说明 |
-|------|------|
-| `inspect_ip_params` | 查询 IP 实例所有 CONFIG.* 参数（含 GUI 隐藏项），支持关键词过滤 |
-| `compare_xci` | 纯 Python 对比两个 XCI 文件的参数差异（无需 Vivado 会话） |
-| `get_ip_status` | 检查哪些 IP 需要升级 / 被锁定 / 已最新,附 upgrade_ip 批量建议 |
-
-### 离线摸底（无需 Vivado 会话，纯 Python）
-| 工具 | 说明 |
-|------|------|
-| `parse_xpr` | 离线解析 .xpr 工程文件——不启 Vivado 秒级拿 part/顶层/源文件(按 fileset 分组,含 .v/.mem/.xci IP)/XDC/runs。对照 `get_project_info` 需先 open_project(中文路径会 TclStackFree 崩) |
-| `parse_bit_header` | 离线解析 .bit 头部——设计名/part(原始 `7k325tffg900` + 规整 `xc7k325tffg900`)/构建日期时间/SHA256。烧前防错板 + 交付对账,Vivado 无 Tcl 命令读离线 .bit |
-| `parse_ltx` | 离线解析 .ltx ILA 探针清单——probe 名/位宽/映射 net。连板抓波前先拿清单,`get_hw_probes` 需活 hw session |
-
-### 结构化报告
-| 工具 | 说明 |
-|------|------|
-| `get_io_report` | IO 引脚报告（JSON），自动判定 GT/GPIO 类型 |
-| `get_timing_report` | 文本 / JSON 时序证据，标注设计阶段；支持 `report_file` 离线报告与 `baseline_file` 基线对比，含 setup / hold / pulse-width 指标和违例路径分析。缺数据不能判为通过 |
-| `get_cdc_report` | 现场/离线 CDC JSON，按规则与时钟对统计报告检查条目，保留豁免和明细截断信息；不修改约束、不判完整签核 |
-| `get_utilization_report` | 结构化资源占用(LUT/FF/BRAM/DSP/IOB),> 90% 标 CRITICAL,70-90% 标 WARN |
-
-> 通用报告（power / drc / clock / methodology 等）请直接用
-> `run_tcl("report_power -return_string")`，无需包装。
-
-### 波形显示(XSim)
-| 工具 | 说明 |
-|------|------|
-| `set_wave_zoom` | 设置波形时间缩放窗:改 .wcfg XML → close -force → open 重载(Vivado 2019.1 无 Tcl zoom 命令,跨命令协议封装) |
-| `set_wave_analog` | 把信号设为 Analog 模拟显示:自动补 STYLE_ 前缀 + 全路径/显示名寻址 + 空对象判空(三个实测静默坑一次封掉)。注意先 zoom 后 analog(重载会冲掉 analog 设置) |
-
-### 波形数据查询（无需 Vivado 会话）
-
-| 工具 | 功能 |
 |---|---|
-| `query_waveform` | 读取 VCD，发现信号层次、查询指定时间窗、匹配值 / 变化 / X/Z / 多信号相等条件。返回 timescale、初值、有限事件及截断标志；不据此直接判定仿真通过 |
+| `run_synthesis` | 运行综合。完成后自动打开结果并分析警告 |
+| `run_implementation` | 运行实现，即布局布线 |
+| `get_run_progress` | 查看进行到哪个阶段，以及日志的最后几行。日志超过 2 分钟没有更新时，会提示可能卡住了 |
+| `generate_bitstream` | 生成比特流。发现严重警告时默认停止，确认没有风险后可以用 `force=True` 继续 |
+| `program_device` | 通过 JTAG 把比特流下载到 FPGA，掉电后会丢失 |
 
-## 会话模式
+### 了解工程
 
-`start_session` 工具支持三种模式：
+| 工具 | 说明 |
+|---|---|
+| `get_project_info` | 列出工程名称、器件型号、顶层模块、源文件、约束、IP 和运行状态 |
+| `get_next_suggestion` | 根据工程当前的状态建议下一步，并附上可以直接执行的命令 |
+| `get_pre_commit_summary` | 生成一段 Markdown 摘要，包含时序、资源和警告数量，可以直接贴进提交说明 |
 
-| mode | 效果 | 适合 |
+### 诊断与检查
+
+| 工具 | 说明 |
+|---|---|
+| `get_critical_warnings` | 提取错误和严重警告，按编号归类，其中 18 种附有修复建议。加上 `compare_with_last=True` 可以看出哪些已经消除、哪些是新出现的。也能分析仿真日志（`run_name="sim_1"` 这类名称） |
+| `check_bitstream_readiness` | 检查布线、时序和严重警告，给出 `READY`、`WARN` 或 `BLOCK` |
+| `verify_io_placement_tool` | 对比 XDC 约束与实际的引脚分配。GT 引脚不一致时标为 `CRITICAL`。`-dict` 和传统写法都支持 |
+| `xdc_lint` | 检查 XDC：引脚冲突、缺少电平标准、端口重复约束、时钟缺少周期，以及多个文件之间的冲突。不需要 Vivado |
+| `xdc_auto_fix` | 补上缺失的电平标准和时钟周期。默认只预览，加上 `dry_run=False` 才会写入。补时钟周期需要指定板卡，支持 basys3、nexys-a7、arty-a7、zybo 和 kc705。引脚冲突需要你自己处理 |
+| `verilog_compile_check` | 用 iverilog 或 verilator 检查语法和端口连接，通常比完整综合快得多。没有安装这些工具时会给出安装方法 |
+
+### 分析报告
+
+| 工具 | 说明 |
+|---|---|
+| `get_timing_report` | 分析建立时间、保持时间、脉冲宽度和违例路径，并标明设计处于哪个阶段。`report_file` 用来读取现成的报告，`baseline_file` 用来和之前的结果比较。数据不全时不会判为通过 |
+| `get_cdc_report` | 按规则和时钟对统计跨时钟域检查结果，保留已豁免的条目。可以查询当前设计，也可以读取现成的报告。它不修改约束，也不能代替完整的 CDC 签核 |
+| `get_utilization_report` | 统计 LUT、FF、BRAM、DSP 和 IO 的占用率。70% 到 90% 标为 `WARN`，超过 90% 标为 `CRITICAL` |
+| `get_io_report` | 以 JSON 列出每个端口的引脚、方向、电平标准和 Bank，并区分 GT 和普通 IO |
+
+### IP
+
+| 工具 | 说明 |
+|---|---|
+| `inspect_ip_params` | 查看某个 IP 的全部配置参数，包括图形界面里不显示的。可以按关键词过滤 |
+| `compare_xci` | 对比两个 XCI 文件的参数差异。不需要 Vivado |
+| `get_ip_status` | 列出需要升级、已锁定和已是最新的 IP，并附上升级命令 |
+
+### 离线读取文件
+
+这几个工具不需要启动 Vivado。
+
+| 工具 | 说明 |
+|---|---|
+| `parse_xpr` | 从 `.xpr` 工程文件里读取器件型号、顶层模块、源文件、约束和运行配置。工程路径含中文、Vivado 打开时崩溃的情况下也能用 |
+| `parse_bit_header` | 从 `.bit` 文件里读取设计名、器件型号、生成时间和 SHA256，烧板前可以用来确认没有拿错文件 |
+| `parse_ltx` | 从 `.ltx` 文件里列出 ILA 探针的名称、位宽和对应的网络 |
+
+### 波形
+
+| 工具 | 说明 |
+|---|---|
+| `query_waveform` | 在 VCD 文件里查找信号、某段时间内的变化、X/Z，以及多个信号同时满足条件的时刻。不需要 Vivado。返回的数量有上限，截断时会注明。查询结果不等于仿真通过 |
+| `set_wave_zoom` | 设置 XSim 波形窗口的时间范围 |
+| `set_wave_analog` | 把信号显示为模拟波形。请先设置时间范围，再设置模拟显示，否则后者会被重置 |
+
+## 连接方式
+
+`start_session` 有三种方式：
+
+| 方式 | 行为 | 适合的场景 |
 |---|---|---|
-| `"gui"` (默认) | **先 probe 端口**:已有 vmcp server 直接 attach,没有才 spawn `vivado -mode gui` | 交互开发、实时观察波形/原理图;**支持复用你手动开的 GUI**(只要装过 `vivado-mcp install`) |
-| `"tcl"` | `vivado -mode tcl` 无头子进程 | CI、批处理、不需要 GUI |
-| `"attach"` | 只 attach,不 spawn(端口无 server 时直接报错) | 严格保证不会启新 GUI 进程的场景 |
+| `"gui"`（默认） | 先检查端口。已经有可以连接的 Vivado 时直接使用，没有才启动新的 | 日常开发，想同时看到原理图和波形 |
+| `"tcl"` | 在后台启动，没有图形界面 | 批量运行、CI |
+| `"attach"` | 只连接已经打开的 Vivado。端口上没有时直接报错 | 确保不会启动新的 Vivado |
 
-```
-用户: 启动 GUI 会话
-AI: [调用 start_session(mode="gui")]
-    → 端口空 → spawn 新 Vivado;端口已有 → attach 到现有 GUI
+要让 AI 连接你手动打开的 Vivado，需要事先运行过 `vivado-mcp install`。
 
-用户: 我刚自己手动开了 Vivado GUI,直接接管
-AI: [调用 list_sessions]   → 看到 <external@9999>(你手动开的)
-    [调用 start_session(mode="gui")]   → 自动 attach,不会再开第二个 GUI
+**同时打开多个 Vivado。** 默认使用 9999 端口，换一个会话名称也会连到同一个 Vivado。需要独立的实例时传 `port=0`，会自动分配空闲端口。同一个会话里的命令按顺序执行，不同会话可以同时运行。
 
-用户: 批处理跑 10 个项目
-AI: [调用 start_session(mode="tcl")] → 无 GUI,跑得更快
-```
-
-长时间综合/实现可以启动后立即返回，不占住一次 MCP 调用：
+**后台运行。** 综合和实现默认会等到结束。加上 `wait=False` 会立即返回任务编号，之后再查询进度：
 
 ```text
 run_synthesis(run_name="synth_1", session_id="default", wait=False)
-→ 综合已异步启动。job_id: default:synth_1
+→ job_id: default:synth_1
 
 get_run_progress(run_name="synth_1", session_id="default")
-→ STATUS / PROGRESS / 当前 phase / log tail / 最后更新时间
+→ 状态、进度、当前阶段、日志末尾和最后更新时间
 ```
 
-`job_id` 是由 `session_id:run_name` 组成的任务回执；查询时将两部分分别传给 `get_run_progress`。默认 `wait=True` 保持原有“等待完成并自动诊断”的兼容行为。每个 session 的命令严格串行，不同 session 可并行。
+任务编号由会话名称和运行名称组成，查询时分别填入两个参数。
 
-### Resources
+**会话状态。** 支持 MCP Resource 的客户端可以直接读取：
 
-- `vivado://sessions`：当前所有会话的结构化状态
-- `vivado://session/{session_id}/status`：指定会话的状态、模式、端口与存活信息
+- `vivado://sessions`：所有会话
+- `vivado://session/{session_id}/status`：某个会话的状态、连接方式和端口
 
-## 工作流 Prompts
+## 工作流 Prompt
 
-Prompts 解决的是“按什么顺序做、什么证据才算完成”，不会增加工具数量。正文只在选择该 Prompt 时加载，不会全部常驻上下文。
+工具解决“能做什么”，Prompt 规定“按什么顺序做、做到什么程度才算完成”。只有选用某个 Prompt 时，它的内容才会加载。
 
-五个可分发 Skill 与对应 Prompt 使用同一份正文。查看及导出：
+| Prompt | 用途 | 完成标准 |
+|---|---|---|
+| `fpga_workflow` | 从 RTL 到比特流的完整流程 | 前一步失败就不进入下一步，布线后的检查通过才生成比特流 |
+| `debug_timing` | 时序收敛 | 先记录基线，每次只做最小的修改，再用同样的指标复测。不允许用错误的 false path 掩盖问题 |
+| `debug_gt_mapping` | GT 引脚与通道映射 | 原理图、XDC 和实际布局三者一致后才修改约束 |
+| `debug_ip_config` | IP 参数与 XCI 差异 | 参考配置来源可靠，修改后重新生成 IP 并通过综合 |
+| `debug_pcie` | PCIe 问题排查 | 依次检查物理层、时钟与复位、时序、协议，前一层没有通过就不往下查 |
+| `simulation_bringup` | XSim 仿真 | 编译成功不算通过，必须真正运行了测试，并且结果是最新的 |
+| `cdc_audit` | 跨时钟域审查 | 不用豁免掩盖真实问题，每条约束都有结构上的依据 |
+| `ila_hardware_debug` | 插入 ILA、下载和抓波形 | 比特流与探针文件匹配，明确指定 JTAG 设备，等待时间有上限 |
+| `project_bringup` | 接手或新建工程 | 静态检查、功能验证和构建逐步进行，每一步都有记录 |
+| `waveform_debug` | 分析已有的 VCD 波形 | 写明查询的信号和时间范围、结果是否被截断，并与测试结论分开 |
+| `constraints_authoring` | 编写或审查 XDC | 参数来自接口或板卡的真实数据，并确认约束作用在正确的对象上 |
 
-```powershell
+其中五个 Prompt 也以 Skill 的形式提供，内容相同，可以导出后放进支持 Skill 的客户端：
+
+```bash
 vivado-mcp skills list
 vivado-mcp skills export ./fpga-skills
 vivado-mcp skills export ./fpga-skills --skill vivado-cdc-audit
 ```
 
-将导出的目录按客户端支持的方式导入即可。导出不覆盖已有修改：内容相同则跳过，冲突则报错，可选新目录重新导出。无需安装 SynthPilot 或 oh-my-fpga。
+导出时不会覆盖你改过的文件：内容相同就跳过，有冲突则报错。
 
-| Prompt | 用途 | 核心门禁 |
-|---|---|---|
-| `fpga_workflow` | RTL 到 bitstream 的完整流程 | 上游失败不进入下游，post-route signoff 后才写 bitstream |
-| `debug_timing` | setup/hold 时序收敛 | baseline → 分类 → 最小修复 → 同指标复测，禁止假 false path |
-| `debug_gt_mapping` | GT 引脚与 Lane 映射 | 原理图/XDC/实际布局三方证据一致后再改约束 |
-| `debug_ip_config` | IP 参数与 XCI 漂移 | golden 来源可信、修改后 regenerate + synthesis 验证 |
-| `debug_pcie` | PCIe 分层排查 | 物理 → 时钟复位 → 时序 → 协议，上一层未过不下钻 |
-| `simulation_bringup` | XSim 编译、运行与失败分类 | compile 不等于 pass；必须有非零测试和新鲜运行结果 |
-| `cdc_audit` | CDC crossing 审计 | 不用 waiver 隐藏真实 crossing，约束必须有结构证据 |
-| `ila_hardware_debug` | ILA 插入、烧录与采波 | bit/ltx 配对、明确 JTAG target、有限等待，禁止全机 kill XSim |
-| `project_bringup` | 接管或建立工程，按请求范围推进 | 静态预检、功能验证和构建逐阶段记录 |
-| `waveform_debug` | 已有 VCD 离线查询与必要时导出 | 明确信号、窗口、截断与独立测试结论 |
-| `constraints_authoring` | 编写或审查 XDC | 参数来自接口/板级事实，验证对象、min/max 与例外覆盖 |
-
-## CLI 参考
+## 命令行
 
 | 命令 | 说明 |
 |---|---|
-| `python -m vivado_mcp` | 启动 MCP server（供 AI 工具调用） |
-| `vivado-mcp serve` | 同上 |
-| `vivado-mcp install [path] [--port 9999]` | 注入 Vivado_init.tcl |
-| `vivado-mcp uninstall [path]` | 从 Vivado_init.tcl 移除 |
-| `vivado-mcp doctor [path] [--port 9999] [--json]` | 只读检查环境与连接 |
-| `vivado-mcp doctor --report` | 输出可贴到 issue 的 Markdown 环境报告，已隐去用户名、主机名和授权服务器地址 |
-| `vivado-mcp doctor --fix [--client all\|claude-code\|codex]` | 备份后修复可安全自动处理的配置 |
-| `vivado-mcp skills list [--json]` | 查看随包分发的五项工作流与 Prompt 映射 |
-| `vivado-mcp skills export DEST [--skill NAME]` | 导出到指定目录；保留已有修改，不自动配置客户端 |
-| `vivado-mcp version` | 显示版本 |
+| `vivado-mcp doctor [path] [--port 9999] [--json]` | 检查环境和连接，不做任何修改 |
+| `vivado-mcp doctor --fix [--client all\|claude-code\|codex]` | 备份后自动修复可以安全处理的问题 |
+| `vivado-mcp doctor --report` | 生成可以贴进 issue 的环境报告，自动隐去用户名、主机名和授权服务器地址 |
+| `vivado-mcp install [path] [--port 9999]` | 让 Vivado 图形界面启动时允许 AI 连接 |
+| `vivado-mcp uninstall [path]` | 撤销上面的改动 |
+| `vivado-mcp skills list [--json]` | 列出自带的 Skill |
+| `vivado-mcp skills export DEST [--skill NAME]` | 把 Skill 导出到指定目录 |
+| `vivado-mcp version` | 显示版本号 |
+| `vivado-mcp serve` | 启动 MCP 服务。一般由客户端自动运行，与 `python -m vivado_mcp` 相同 |
+
+`path` 是 Vivado 可执行文件的路径，省略时自动查找。
 
 ## 架构
 
 ```mermaid
 flowchart LR
-    Agent["Claude Code / Cursor / Codex"] -->|"stdio MCP"| MCP["vivado-mcp"]
-    MCP --> Tools["32 Tools"]
-    MCP --> Prompts["11 Workflow Prompts"]
-    MCP --> Resources["2 Session Resources"]
-    Tools --> Tcl["SubprocessSession<br/>mode=tcl"]
-    Tools --> Gui["GuiSession<br/>mode=gui"]
-    Tools --> Attach["GuiSession<br/>mode=attach"]
-    Tcl -->|"stdio + UUID sentinel"| VivadoTcl["vivado -mode tcl"]
-    Gui -->|"TCP length-prefix"| VivadoGui["local Vivado GUI"]
-    Attach -->|"TCP length-prefix"| VivadoGui
+    Agent["Claude Code / Cursor / Codex"] -->|"MCP (stdio)"| MCP["vivado-mcp"]
+    MCP --> Tools["32 个工具"]
+    MCP --> Prompts["11 个工作流 Prompt"]
+    MCP --> Resources["2 个会话状态 Resource"]
+    Tools --> Tcl["tcl 方式"]
+    Tools --> Gui["gui 方式"]
+    Tools --> Attach["attach 方式"]
+    Tcl -->|"标准输入输出"| VivadoTcl["Vivado（无界面）"]
+    Gui -->|"本机 TCP"| VivadoGui["Vivado 图形界面"]
+    Attach -->|"本机 TCP"| VivadoGui
 ```
 
-**核心协议**：
-- **subprocess 模式**：`catch + UUID sentinel`（stdio 分帧）
-- **GUI/attach 模式**：TCP length-prefix framing（4 字节 BE + UTF-8 payload）
-- 命令通过十六进制编码传输，避免 Tcl 注入，并覆盖含空格、中文和特殊字符的路径
-- 每个 session 同时只拥有一个在途响应；调用超时不会释放协议所有权，避免迟到响应污染下一条命令
+- **`tcl` 方式**通过标准输入输出通信，每条命令用唯一的标记区分结果。
+- **`gui` 和 `attach` 方式**通过 TCP 通信，只监听本机地址。每条消息前有 4 字节的长度。
+- 命令以十六进制编码传输，路径里的空格、中文和特殊字符不会破坏 Tcl 语法。
+- 每个会话同一时间只处理一条命令。即使某条命令超时，它迟到的结果也不会被当成下一条命令的结果。
