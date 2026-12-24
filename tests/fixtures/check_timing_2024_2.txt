@@ -1,0 +1,39 @@
+check_timing report
+
+Table of Contents
+-----------------
+1. checking no_clock (117)
+2. checking constant_clock (0)
+3. checking pulse_width_clock (0)
+4. checking unconstrained_internal_endpoints (298)
+5. checking no_input_delay (71)
+
+1. checking no_clock (117)
+--------------------------
+ There are 61 register/latch pins with no clock driven by root clock pin: infrastructure_control/spi_flash/spi_clk_reg/Q (HIGH)
+
+ There are 56 register/latch pins with no clock driven by root clock pin: infrastructure_control/spi_pll/spi_clk_reg/Q (HIGH)
+
+
+2. checking constant_clock (0)
+------------------------------
+ There are 0 register/latch pins with constant_clock.
+
+
+3. checking pulse_width_clock (0)
+---------------------------------
+ There are 0 register/latch pins which need pulse_width check
+
+
+4. checking unconstrained_internal_endpoints (298)
+--------------------------------------------------
+ There are 298 pins that are not constrained for maximum delay. (HIGH)
+
+ There are 0 pins that are not constrained for maximum delay due to constant clock.
+
+
+5. checking no_input_delay (71)
+-------------------------------
+ There are 71 input ports with no input delay specified. (HIGH)
+
+ There are 0 input ports with no input delay but user has a false path constraint.

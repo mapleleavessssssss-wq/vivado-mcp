@@ -86,6 +86,27 @@ def physical_design_stage(raw: str) -> tuple[str, dict]:
     return "unknown", evidence
 
 
+def constraint_gaps(raw: str) -> list[str]:
+    """从 check_timing 段找出没有参与时序分析的引脚；没有该段时返回空列表。
+
+    这些引脚不进摘要，所以 WNS 为正也不能说明它们满足时序。各版本的标题写法不同
+    （新版带计数），明细行一致，因此只累加明细行。
+    """
+    def total(pattern: str) -> int:
+        return sum(int(n) for n in re.findall(rf"^\s*There (?:are|is) (\d+) {pattern}", raw, re.M))
+
+    no_clock = total(r"register/latch pins? with no clock")
+    endpoints = total(r"pins? that (?:are|is) not constrained for maximum delay")
+    gaps = []
+    if no_clock:
+        gaps.append(f"{no_clock} 个寄存器/锁存器引脚没有时钟约束(no_clock)，未参与时序分析")
+    if endpoints:
+        gaps.append(
+            f"{endpoints} 个内部端点未约束(unconstrained_internal_endpoints)，未参与时序分析"
+        )
+    return gaps
+
+
 def summary_metrics(raw: str) -> tuple[dict, str, list[str]]:
     """分别解析 setup/hold/pulse 数值；缺失不是零，部分违例仍保留。"""
     tokens = summary_tokens(raw)
@@ -170,6 +191,8 @@ def make_timing_evidence(
         stage = physical_stage
         stage_source = "live_route_status"
     metrics, parse_status, diagnostics = summary_metrics(raw)
+    verdict = evidence_verdict(metrics, parse_status, stage)
+    verdict["reasons"].extend(constraint_gaps(raw))
     if report.violating_paths_error:
         diagnostics.append(f"违例路径查询降级: {report.violating_paths_error}")
     return {
@@ -184,7 +207,7 @@ def make_timing_evidence(
             "stage_evidence": stage_evidence if live_stage_output else None,
         },
         "stage": stage, "context": context, "parse_status": parse_status,
-        "metrics": metrics, "verdict": evidence_verdict(metrics, parse_status, stage),
+        "metrics": metrics, "verdict": verdict,
         "comparison": None, "diagnostics": diagnostics,
         "paths": [asdict(path) for path in report.paths[:50]],
         "paths_truncated": len(report.paths) > 50,
@@ -317,6 +340,7 @@ def format_readiness_evidence(
         verdict = evidence_verdict(metrics, parse_status, stage)
         if verdict["status"] == "violated":
             blockers.append("时序违例(setup/hold/pulse-width 摘要未满足)")
+        warnings.extend(constraint_gaps(timing_raw))
         if parse_status == "ok":
             setup, hold = metrics["setup"], metrics["hold"]
             timing_line = (

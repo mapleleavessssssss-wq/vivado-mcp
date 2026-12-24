@@ -9,7 +9,7 @@
 
 存储位置优先级:
 1. ``<project_dir>/.vmcp/last_cw_{run_name}.json``
-2. ``~/.claude/vivado-mcp/last_cw_{run_name}.json`` (fallback)
+2. ``~/.claude/vivado-mcp/last_cw_{run_name}_{工程目录哈希}.json`` (fallback,各工程分开)
 
 本模块不依赖 Vivado,不做任何 I/O 之外的副作用,方便单元测试。
 """
@@ -97,7 +97,9 @@ def _resolve_snapshot_path(run_name: str, project_dir: str | None) -> Path:
     """按优先级决定快照 JSON 路径。
 
     1. ``<project_dir>/.vmcp/last_cw_{run_name}.json`` —— 如果 project_dir 可用且目录可写
-    2. ``~/.claude/vivado-mcp/last_cw_{run_name}.json`` —— 兜底
+    2. ``~/.claude/vivado-mcp/last_cw_{run_name}_{工程目录哈希}.json`` —— 兜底;
+       这个目录由所有工程共用,不加哈希会读到别的工程的快照。工程目录未知时不带哈希,
+       这种快照分不清属于谁,调用方不能拿它做差分
 
     目录不存在会自动 ``mkdir(exist_ok=True, parents=True)``。
     ``project_dir`` 创建失败(只读/不存在等)时静默降级到 fallback,保证快照逻辑
@@ -123,6 +125,9 @@ def _resolve_snapshot_path(run_name: str, project_dir: str | None) -> Path:
 
     fallback_dir = Path.home() / ".claude" / "vivado-mcp"
     fallback_dir.mkdir(parents=True, exist_ok=True)
+    if project_dir:
+        project_key = hashlib.sha1(str(project_dir).encode("utf-8")).hexdigest()[:16]
+        filename = f"last_cw_{run_name}_{project_key}.json"
     return fallback_dir / filename
 
 

@@ -597,6 +597,38 @@ class TestAnalyzePath:
         tag, _ = analyze_path_pattern(p)
         assert tag == "CDC"
 
+    @staticmethod
+    def _path(**overrides) -> ViolatingPath:
+        fields = {
+            "slack": -1.0, "startpoint": "u_a/src_reg/C", "endpoint": "u_b/dst_reg/D",
+            "start_clock": "clk_a", "end_clock": "clk_a", "logic_delay": 1.0,
+            "route_delay": 1.0, "clock_skew": 0.0, "levels": 1, "type": "setup",
+        }
+        return ViolatingPath(**(fields | overrides))
+
+    @pytest.mark.parametrize("name", ["clk{0}", "clk{x}", "clk{}", "clk{0"])
+    def test_cdc_advice_keeps_braces_in_names(self, name: str):
+        """名称里的花括号要原样输出,不能被当成格式占位符而让整份报告失败。"""
+        _, advice = analyze_path_pattern(self._path(start_clock=name, endpoint=f"u_b/{name}/D"))
+        assert f"({name}→clk_a)" in advice
+        assert f"在 u_b/{name}/D 前" in advice
+        assert f"-from [get_clocks {{{name}}}] -to [get_clocks {{clk_a}}]" in advice
+
+    @pytest.mark.parametrize("overrides,port,where", [
+        ({"startpoint": "data_in[7]"}, "data_in[7]", "后"),
+        ({"endpoint": "led[0]"}, "led[0]", "前"),
+    ], ids=["input", "output"])
+    def test_io_advice_is_ready_to_use(self, overrides: dict, port: str, where: str):
+        """命令要填好端口名;输出端口的寄存器在端口之前,不是之后。
+
+        IOB 可以直接设在端口上,见 UG912 "IOB" 属性页的示例
+        ``set_property IOB TRUE [get_ports ACK]``。
+        """
+        _, advice = analyze_path_pattern(self._path(**overrides))
+        assert "<" not in advice
+        assert f"set_property IOB TRUE [get_ports {{{port}}}]" in advice
+        assert f"{port} {where}" in advice
+
 
 class TestClockSkewPattern:
     """CLOCK_SKEW:偏斜是违例主因时,不能再归为走线或组合逻辑问题。

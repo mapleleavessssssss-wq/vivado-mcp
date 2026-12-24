@@ -274,10 +274,9 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
         tag = "CDC"
         advice = (
             f"跨时钟域路径({path.start_clock}→{path.end_clock})。"
-            "建议在 {} 前加 2 级同步器(FF/FF),或对该路径设 "
-            "`set_false_path -from [get_clocks {}] -to [get_clocks {}]`(若逻辑上允许异步)。".format(
-                path.endpoint, path.start_clock, path.end_clock
-            )
+            f"建议在 {path.endpoint} 前加 2 级同步器(FF/FF),或对该路径设 "
+            f"`set_false_path -from [get_clocks {{{path.start_clock}}}] "
+            f"-to [get_clocks {{{path.end_clock}}}]`(若逻辑上允许异步)。"
         )
         return (tag, advice)
 
@@ -286,12 +285,12 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
     dst_is_port = _looks_like_port(path.endpoint)
     if src_is_port or dst_is_port:
         port = path.startpoint if src_is_port else path.endpoint
-        side = "输入" if src_is_port else "输出"
+        side, where = ("输入", "后") if src_is_port else ("输出", "前")
         tag = "IO_UNREGISTERED"
         advice = (
             f"{side}端口 {port} 未经 IOB 寄存器,IO 延迟直接算进数据路径。"
-            f"建议在 {port} 后立刻插入一级寄存器,"
-            "并设 `set_property IOB TRUE [get_cells <那个寄存器>]` 把该寄存器压到 IOB 里。"
+            f"建议在 {port} {where}紧挨着放一级寄存器(中间不要有组合逻辑),"
+            f"并设 `set_property IOB TRUE [get_ports {{{port}}}]` 把该寄存器压到 IOB 里。"
         )
         return (tag, advice)
 

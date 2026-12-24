@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -70,6 +71,12 @@ WNS(ns) TNS(ns) TNS Failing Endpoints TNS Total Endpoints WHS(ns) THS(ns) THS Fa
 -------
 0.1 0 0 150 0.1 0 0 150 0.2 0 0 2
 """  # noqa: E501
+
+
+def _with_check_timing(name: str) -> str:
+    """把真实的 check_timing 段插到摘要表之前(和 Vivado 的输出顺序一致)。"""
+    marker = "Design Timing Summary"
+    return _FULL_TIMING.replace(marker, _load_fixture(name) + "\n" + marker, 1)
 
 
 class TestTimingEvidenceTools:
@@ -175,6 +182,53 @@ class TestReadinessEvidence:
         with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
             result = await check_bitstream_readiness(ctx=_mock_context())
         assert ("READY" in result) is ready
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("name,no_clock,endpoints", [
+        ("check_timing_2019_2.txt", 116, 168), ("check_timing_2024_2.txt", 117, 298),
+    ])
+    async def test_unclocked_registers_are_not_ready(self, name, no_clock, endpoints):
+        """摘要全部满足,但没有时钟的寄存器根本没参与分析(来源见 test_timing_evidence.py)。"""
+        from vivado_mcp.tools.report_tools import check_bitstream_readiness
+
+        session = AsyncMock()
+        session.execute.side_effect = [
+            _make_tcl_result("VMCP_PRE_BIT:status=route_design Complete!,critical_warnings=0\n"
+                             "VMCP_PRE_BIT_TOP:top"),
+            _make_tcl_result(_with_check_timing(name)),
+        ]
+        with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
+            result = await check_bitstream_readiness(ctx=_mock_context())
+        assert "READY" not in result
+        assert "WARN" in result
+        assert str(no_clock) in result
+        assert str(endpoints) in result
+
+    @pytest.mark.asyncio
+    async def test_zero_check_timing_counts_stay_ready(self):
+        from vivado_mcp.tools.report_tools import check_bitstream_readiness
+
+        clean = re.sub(r"There are \d+", "There are 0", _with_check_timing(
+            "check_timing_2019_2.txt"))
+        session = AsyncMock()
+        session.execute.side_effect = [
+            _make_tcl_result("VMCP_PRE_BIT:status=route_design Complete!,critical_warnings=0\n"
+                             "VMCP_PRE_BIT_TOP:top"),
+            _make_tcl_result(clean),
+        ]
+        with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
+            result = await check_bitstream_readiness(ctx=_mock_context())
+        assert "READY" in result
+
+    @pytest.mark.asyncio
+    async def test_timing_report_text_mentions_unclocked_registers(self, tmp_path):
+        from vivado_mcp.tools.report_tools import get_timing_report
+
+        path = tmp_path / "report.rpt"
+        path.write_text(_with_check_timing("check_timing_2024_2.txt"), encoding="utf-8")
+        text = await get_timing_report(report_file=str(path))
+        assert "117" in text
+        assert "298" in text
 
     @pytest.mark.asyncio
     async def test_preflight_command_error_cannot_use_success_looking_payload(self):
@@ -467,6 +521,47 @@ class TestPreCommitSummaryNa:
         assert "- 资源:" not in result          # 资源段不渲染(空数据不能装有数据)
         # 降级原因写进了日志(spec §5:caplog 断言具体原因)
         assert any("资源报告解析降级" in r.getMessage() for r in caplog.records)
+
+    @pytest.mark.asyncio
+    async def test_ultrascale_luts_and_uram_are_listed(self):
+        """UltraScale 的 CLB LUTs / URAM 也要进摘要(命名来源见 test_util_parser.py)。"""
+        from vivado_mcp.tools.report_tools import get_pre_commit_summary
+
+        util = (
+            "| Site Type | Used | Fixed | Prohibited | Available | Util% |\n"
+            "| CLB LUTs | 91 | 0 | 0 | 1728000 | <0.01 |\n"
+            "| CLB Registers | 104 | 0 | 0 | 3456000 | <0.01 |\n"
+            "| Block RAM Tile | 1 | 0 | 0 | 2688 | 0.04 |\n"
+            "| URAM | 0 | 0 | 0 | 1280 | 0.00 |\n"
+        )
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[
+            _make_tcl_result(_PROJ_INFO),
+            _make_tcl_result(_load_fixture("sample_report_timing.txt")),
+            _make_tcl_result(util),
+            _make_tcl_result("VMCP_DIAG:errors=0,critical_warnings=0,warnings=0"),
+        ])
+        with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
+            result = await get_pre_commit_summary(ctx=_mock_context())
+
+        for name in ("CLB LUTs", "CLB Registers", "Block RAM Tile", "URAM"):
+            assert f"`{name}`" in result
+
+    @pytest.mark.asyncio
+    async def test_unclocked_registers_are_a_risk(self):
+        from vivado_mcp.tools.report_tools import get_pre_commit_summary
+
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[
+            _make_tcl_result(_PROJ_INFO),
+            _make_tcl_result(_with_check_timing("check_timing_2024_2.txt")),
+            _make_tcl_result(_load_fixture("sample_report_utilization.txt")),
+            _make_tcl_result("VMCP_DIAG:errors=0,critical_warnings=0,warnings=0"),
+        ])
+        with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
+            result = await get_pre_commit_summary(ctx=_mock_context())
+        assert "[WARN]" in result
+        assert "117" in result
 
     @pytest.mark.asyncio
     async def test_ok_timing_stays_ready(self):

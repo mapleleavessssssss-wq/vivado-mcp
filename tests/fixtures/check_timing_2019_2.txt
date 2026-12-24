@@ -1,0 +1,39 @@
+check_timing report
+
+Table of Contents
+-----------------
+1. checking no_clock
+2. checking constant_clock
+3. checking pulse_width_clock
+4. checking unconstrained_internal_endpoints
+5. checking no_input_delay
+
+1. checking no_clock
+--------------------
+ There are 58 register/latch pins with no clock driven by root clock pin: fm_interface_1/u0/g_gt_channel[0].g_gth.gthe2_i/RXOUTCLK (HIGH)
+
+ There are 58 register/latch pins with no clock driven by root clock pin: fm_interface_2/u0/g_gt_channel[0].g_gth.gthe2_i/RXOUTCLK (HIGH)
+
+
+2. checking constant_clock
+--------------------------
+ There are 0 register/latch pins with constant_clock.
+
+
+3. checking pulse_width_clock
+-----------------------------
+ There are 0 register/latch pins which need pulse_width check
+
+
+4. checking unconstrained_internal_endpoints
+--------------------------------------------
+ There are 168 pins that are not constrained for maximum delay. (HIGH)
+
+ There are 0 pins that are not constrained for maximum delay due to constant clock.
+
+
+5. checking no_input_delay
+--------------------------
+ There are 36 input ports with no input delay specified. (HIGH)
+
+ There are 2 input ports with no input delay but user has a false path constraint. (MEDIUM)

@@ -1,0 +1,25 @@
+Copyright 1986-2014 Xilinx, Inc. All Rights Reserved.
+-----------------------------------------------------------------------------------
+| Tool Version : Vivado v.2014.1 (win64) Build 881834 Fri Apr  4 14:15:54 MDT 2014
+| Date         : Tue May 06 11:19:28 2014
+| Host         : HOST running 64-bit major release  (build 7600)
+| Command      : report_ip_status
+-----------------------------------------------------------------------------------
+
+IP Status Summary
+
+1. Project IP Status
+--------------------
+Your project uses 13 IP. Some of these IP may have undergone changes in this release of the software. Please review the recommended actions.
+
+More information on the Xilinx versioning policy is available at www.xilinx.com.
+
+Project IP Instances
++-----------------------------------+----------------------------------+----------------+-----------+--------------------+---------+--------------+------------+----------------------+
+| Instance Name                     | Status                           | Recommendation | Change    | IP Name            | IP      | New Version  | New        | Original Part        |
+|                                   |                                  |                | Log       |                    | Version |              | License    |                      |
++-----------------------------------+----------------------------------+----------------+-----------+--------------------+---------+--------------+------------+----------------------+
+| mb_ex_1_iomodule_0_0              | IP board change. IP part change. | Retarget IP.   |  *(1)     | IOModule           | 2.2     | 2.2 (Rev. 1) | Included   | xc7k325tffg900-2     |
+|                                   |                                  |                |           |                    | (Rev.   |              |            |                      |
+|                                   |                                  |                |           |                    | 1)      |              |            |                      |
++-----------------------------------+----------------------------------+----------------+-----------+--------------------+---------+--------------+------------+----------------------+

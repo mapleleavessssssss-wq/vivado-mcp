@@ -18,6 +18,17 @@
   关掉,未保存的内容会丢失;现在改为接管,停止会话时只断开连接。
 - 输出中以 `Vivado` 开头的正常内容不再被删掉,例如综合策略 `Vivado Synthesis Defaults`。
 - 安装路径含中文或 `$`、`[` 等字符时,`start_session` 能正常启动 GUI 会话。以前只能等到超时。
+- `get_ip_status` 按 Vivado 的真实表格解析,没有明确标为最新的 IP 都会列出,不再误报“全部最新”;
+  `Unlocked` 不再算作锁定。
+- 资源报告支持 UltraScale、UltraScale+ 和 Versal 的行名,以及 `Slice LUTs*`、半个 BRAM 和 `<0.01`。
+  读不出的核心行会标为 `[DEGRADED]`。
+- `verify_io_placement_tool` 会列出没找到的端口和读不了的 XDC,这时不再报告引脚全部正确。
+- 有寄存器没有时钟或内部端点未约束时,`check_bitstream_readiness` 和 `get_pre_commit_summary` 由 `READY`
+  改为 `WARN`,时序报告也会提示。
+- `get_critical_warnings` 在 run 失败但日志没有错误行时会明确说明。详情没读全或 run 未完成时,不再报告
+  “已消除”,也不覆盖上次快照。存在用户目录里的快照按工程分开。
+- 违例路径的 IOB 建议直接填好端口名,输出端口的寄存器位置改为端口之前。时钟名带特殊字符时,
+  建议里的命令也能直接使用。
 
 ### 文档
 

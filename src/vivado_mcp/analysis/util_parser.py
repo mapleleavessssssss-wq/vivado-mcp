@@ -19,9 +19,9 @@ from dataclasses import asdict, dataclass, field
 class ResourceUsage:
     """单项资源占用(如 LUT/FF/BRAM)。"""
     name: str        # 资源名称(如 "Slice LUTs")
-    used: int        # 已用数量
+    used: int | float  # 已用数量;Block RAM Tile 会出现半个(如 364.5)
     available: int   # 总可用数
-    percent: float   # 使用百分比 0-100
+    percent: float   # 使用百分比 0-100;报告写 "<0.01" 时取上限 0.01
 
     @property
     def is_critical(self) -> bool:
@@ -41,7 +41,7 @@ class UtilizationReport:
     # Block RAM 子表行(RAMB36/FIFO* 等),仅 detail 输出用,不进 resources。
     # "RAMB36E1 only" 这类行真实报告里 Available/Util% 单元格为空 → 记 0。
     bram_detail: list[ResourceUsage] = field(default_factory=list)
-    # 格式不识别时的说明(有表格行但所有表头都无法定位列),正常为空
+    # 格式不识别或核心资源行读不出数值时的说明,正常为空
     parse_error: str = ""
 
     def get(self, name: str) -> ResourceUsage | None:
@@ -63,15 +63,22 @@ class UtilizationReport:
 #  表格解析
 # ============================================================== #
 
-# 只关心这几个核心资源(xc7a35t 常见瓶颈,按重要度排)
+# 只关心这几个核心资源(按重要度排)。命名随器件系列变化:
+# 7 系列是 Slice LUTs / Slice Registers,UltraScale(+) 是 CLB LUTs / CLB Registers,
+# Versal 是 CLB LUTs / Registers / DSP Slices
 _CORE_RESOURCES = (
     "Slice LUTs",
+    "CLB LUTs",
     "LUT as Logic",
     "LUT as Memory",
     "Slice Registers",
+    "CLB Registers",
+    "Registers",
     "Register as Flip Flop",
     "Block RAM Tile",
+    "URAM",
     "DSPs",
+    "DSP Slices",
     "Bonded IOB",
     "BUFGCTRL",
     "MMCME2_ADV",
@@ -82,8 +89,12 @@ _CORE_RESOURCES = (
 _BRAM_DETAIL_RESOURCES = (
     "RAMB36/FIFO*",
     "RAMB36E1 only",
+    "RAMB36E2 only",
+    "RAMB36E5",
     "RAMB18",
     "RAMB18E1 only",
+    "RAMB18E2 only",
+    "RAMB18E5*",
 )
 
 
@@ -93,6 +104,14 @@ def _split_cells(line: str) -> list[str] | None:
     if len(s) < 2 or not (s.startswith("|") and s.endswith("|")):
         return None
     return [c.strip() for c in s[1:-1].split("|")]
+
+
+def _parse_used(cell: str) -> int | float:
+    """解析 Used 单元格;半个 Block RAM Tile 写作 ``364.5``。"""
+    try:
+        return int(cell)
+    except ValueError:
+        return float(cell)
 
 
 def parse_utilization(raw_text: str) -> UtilizationReport:
@@ -105,13 +124,14 @@ def parse_utilization(raw_text: str) -> UtilizationReport:
     Vivado 2020.1+ 在 Fixed 后多一列 Prohibited —— 按固定位置取列会整列错位
     (available=0、percent=资源总数,产出假 CRITICAL)。
     有表格行但解析不出任何核心资源时,设置 parse_error 显式报告降级
-    (区分"表头不识别"与"表头可识别但行名不在收录集",如 UltraScale
-    的 'CLB LUTs' 命名),而不是静默返回空结果。
+    (区分"表头不识别"与"表头可识别但行名不在收录集"),而不是静默返回空结果。
+    核心资源行读不出数值时同样写进 parse_error:少一行资源会让人以为没有瓶颈。
     """
     resources: list[ResourceUsage] = []
     bram_detail: list[ResourceUsage] = []
     seen: set[str] = set()
     seen_detail: set[str] = set()
+    unreadable: list[str] = []
 
     # 当前表格的列索引 (used, available, util%),由最近一个表头行决定
     col: tuple[int, int, int] | None = None
@@ -141,16 +161,20 @@ def parse_utilization(raw_text: str) -> UtilizationReport:
             continue
 
         name = cells[0]
+        # 综合后的 LUT 行名带脚注星号("Slice LUTs*",表示估算值)
+        core_name = name.rstrip("*").rstrip()
         # 去重(同名资源可能在多个表格出现),只收核心资源/BRAM 子行
-        if name in _CORE_RESOURCES and name not in seen:
+        if core_name in _CORE_RESOURCES and core_name not in seen:
+            seen.add(core_name)
             try:
-                used = int(cells[used_i])
+                used = _parse_used(cells[used_i])
                 avail = int(cells[avail_i])
-                pct = float(cells[pct_i])
+                pct = float(cells[pct_i].removeprefix("<"))
             except ValueError:
+                unreadable.append(core_name)
                 continue
-            seen.add(name)
-            resources.append(ResourceUsage(name=name, used=used, available=avail, percent=pct))
+            resources.append(
+                ResourceUsage(name=core_name, used=used, available=avail, percent=pct))
         elif name in _BRAM_DETAIL_RESOURCES and name not in seen_detail:
             # 子行(如 "RAMB36E1 only")的 Available/Util% 单元格可能为空 → 记 0
             try:
@@ -159,7 +183,7 @@ def parse_utilization(raw_text: str) -> UtilizationReport:
                 continue
             try:
                 avail = int(cells[avail_i]) if cells[avail_i] else 0
-                pct = float(cells[pct_i]) if cells[pct_i] else 0.0
+                pct = float(cells[pct_i].removeprefix("<")) if cells[pct_i] else 0.0
             except ValueError:
                 avail, pct = 0, 0.0
             seen_detail.add(name)
@@ -168,14 +192,18 @@ def parse_utilization(raw_text: str) -> UtilizationReport:
             )
 
     parse_error = ""
-    if not resources and saw_table_row:
+    if unreadable:
+        parse_error = (
+            f"以下资源行读不出数值,占用未知: {', '.join(unreadable)}。"
+            '请用 run_tcl("report_utilization -return_string") 查看原始报告。'
+        )
+    elif not resources and saw_table_row:
         if saw_known_header:
-            # 表头能定位列,但没有任何数据行命中收录的核心资源名:
-            # 典型如 UltraScale 的 'CLB LUTs'/'CLB Registers'(非 7 系列命名)
+            # 表头能定位列,但没有任何数据行命中收录的核心资源名
             parse_error = (
                 "资源报告表头可识别(Used/Available/Util%),但没有任何行名"
-                "命中收录的核心资源(Slice LUTs 等 7 系列命名)。"
-                "可能是非 7 系列器件(如 UltraScale 的 'CLB LUTs')的命名差异,"
+                "命中收录的核心资源(Slice LUTs / CLB LUTs 等)。"
+                "可能是器件系列的命名差异,"
                 '请用 run_tcl("report_utilization -return_string") 查看原始报告。'
             )
         else:
@@ -222,9 +250,11 @@ def format_utilization_report(report: UtilizationReport, detail: bool = False) -
         elif r.is_warning:
             flag = " [WARN]"
         lines.append(
-            f"  {r.name:<30s} {r.used:>7d} / {r.available:<7d}  "
+            f"  {r.name:<30s} {r.used:>7} / {r.available:<7d}  "
             f"({r.percent:5.2f}%){flag}"
         )
+    if report.parse_error:
+        lines.append(f"  [DEGRADED] {report.parse_error}")
 
     if has_critical:
         lines.append("")
@@ -243,12 +273,12 @@ def format_utilization_report(report: UtilizationReport, detail: bool = False) -
             for r in report.bram_detail:
                 if r.available > 0:
                     lines.append(
-                        f"  {r.name:<30s} {r.used:>7d} / {r.available:<7d}  "
+                        f"  {r.name:<30s} {r.used:>7} / {r.available:<7d}  "
                         f"({r.percent:5.2f}%)"
                     )
                 else:
                     # "RAMB36E1 only" 行原始报告无 Available/Util%,只显示 used
-                    lines.append(f"  {r.name:<30s} {r.used:>7d}")
+                    lines.append(f"  {r.name:<30s} {r.used:>7}")
         else:
             lines.append("  (未解析到 Block RAM 子表行 —— 设计可能未使用 BRAM)")
 

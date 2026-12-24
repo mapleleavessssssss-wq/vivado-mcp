@@ -6,6 +6,7 @@ GT 端口不匹配标记为 CRITICAL，GPIO 端口不匹配标记为 WARNING。
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 
 from vivado_mcp.analysis.io_parser import IoPort, IoReport
@@ -45,6 +46,7 @@ class IoVerification:
         mismatched: 引脚不匹配的端口数。
         not_found: 在 XDC 中有约束但 report_io 中找不到的端口数。
         mismatches: 不匹配详情列表。
+        not_found_ports: 未找到端口对应的约束。这些端口没有核对过，不能算正确。
     """
 
     total_constrained: int = 0
@@ -52,6 +54,7 @@ class IoVerification:
     mismatched: int = 0
     not_found: int = 0
     mismatches: list[IoMismatch] = field(default_factory=list)
+    not_found_ports: list[XdcConstraint] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         """转换为 JSON 可序列化的字典。"""
@@ -61,6 +64,10 @@ class IoVerification:
             "mismatched": self.mismatched,
             "not_found": self.not_found,
             "mismatches": [asdict(m) for m in self.mismatches],
+            "not_found_ports": [
+                {"port": c.port, "expected_pin": c.pin, "source": c.source_file}
+                for c in self.not_found_ports
+            ],
         }
 
 
@@ -88,7 +95,7 @@ def verify_io_placement(
 
     matched = 0
     mismatched = 0
-    not_found = 0
+    not_found_ports: list[XdcConstraint] = []
     mismatches: list[IoMismatch] = []
 
     for constraint in xdc_constraints:
@@ -96,7 +103,7 @@ def verify_io_placement(
 
         if port_info is None:
             # XDC 中有约束，但 report_io 中找不到该端口
-            not_found += 1
+            not_found_ports.append(constraint)
             continue
 
         # 引脚比较：不区分大小写
@@ -123,21 +130,24 @@ def verify_io_placement(
         total_constrained=len(xdc_constraints),
         matched=matched,
         mismatched=mismatched,
-        not_found=not_found,
+        not_found=len(not_found_ports),
         mismatches=mismatches,
+        not_found_ports=not_found_ports,
     )
 
 
-def format_io_verification(v: IoVerification) -> str:
+def format_io_verification(v: IoVerification, unread_files: Sequence[str] = ()) -> str:
     """将 IO 验证结果格式化为人类可读的文本。
 
     输出包含：
     - 汇总统计（总数、匹配、不匹配、未找到）
     - CRITICAL 不匹配详情（GT 端口，高亮显示）
     - WARNING 不匹配详情（GPIO 端口）
+    - 没有核对到的端口和没有读到的约束文件
 
     Args:
         v: IoVerification 验证结果。
+        unread_files: 读取失败的 XDC（路径和原因），其中的约束没有参与比对。
 
     Returns:
         格式化的文本报告。
@@ -157,8 +167,23 @@ def format_io_verification(v: IoVerification) -> str:
     lines.append(f"未找到端口:    {v.not_found}")
     lines.append("")
 
+    if v.not_found:
+        lines.append("未核对的端口（report_io 中没有，可能未放置、已被优化掉或端口名不一致）")
+        lines.append("-" * 60)
+        for c in v.not_found_ports:
+            lines.append(f"  端口: {c.port}  XDC 约束引脚: {c.pin} (来源: {c.source_file})")
+        lines.append("")
+    if unread_files:
+        lines.append("读取失败的 XDC（其中的约束没有核对）")
+        lines.append("-" * 60)
+        lines.extend(f"  {item}" for item in unread_files)
+        lines.append("")
+
     if not v.mismatches:
-        lines.append("所有约束端口的引脚分配均正确。")
+        if v.not_found or unread_files:
+            lines.append("已核对的端口没有发现引脚不匹配，但核对不完整，不能视为全部正确。")
+        else:
+            lines.append("所有约束端口的引脚分配均正确。")
         return "\n".join(lines)
 
     # 按严重程度分组输出

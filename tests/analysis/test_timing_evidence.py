@@ -8,6 +8,7 @@ import pytest
 
 from vivado_mcp.analysis.timing_evidence import (
     compare_timing_baseline,
+    constraint_gaps,
     make_timing_evidence,
     physical_design_stage,
     read_bounded_text,
@@ -225,3 +226,31 @@ def test_huge_integer_and_deep_json_are_controlled_errors(tmp_path):
     path = tmp_path / "deep.json"
     path.write_text("[" * 12000 + "0" + "]" * 12000)
     assert compare_timing_baseline(evidence(), str(path))["status"] == "error"
+
+
+class TestConstraintGaps:
+    """check_timing 段里没参与分析的引脚。
+
+    两份样本截自 CERN eFEX 公开的 report_timing_summary 报告，摘要都写着
+    "All user specified timing constraints are met."：
+    - 2019.2: efex.web.cern.ch/efex/firmware/ROD/official/v0.0.1 的
+      top_rod_efex_timing_summary_routed.rpt（标题不带计数）
+    - 2024.2: efex_control-v1.7.1 的 top_efex_control_timing_summary_routed_1.rpt
+      （标题带计数）
+    UG949 "No Clock and Unconstrained Internal Endpoints" 要求签核时两项为零。
+    """
+
+    @pytest.mark.parametrize("name,no_clock,endpoints", [
+        ("check_timing_2019_2.txt", 116, 168), ("check_timing_2024_2.txt", 117, 298),
+    ])
+    def test_real_sections(self, name, no_clock, endpoints):
+        raw = (Path(__file__).parents[1] / "fixtures" / name).read_text(encoding="utf-8")
+        gaps = constraint_gaps(raw)
+        assert len(gaps) == 2
+        assert gaps[0].startswith(f"{no_clock} ")
+        assert gaps[1].startswith(f"{endpoints} ")
+        reasons = evidence(raw + report())["verdict"]["reasons"]
+        assert set(gaps) <= set(reasons)
+
+    def test_missing_section_reports_nothing(self):
+        assert constraint_gaps(report()) == []

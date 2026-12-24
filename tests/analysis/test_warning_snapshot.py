@@ -151,6 +151,22 @@ class TestSnapshotRoundTrip:
         assert path.parent == expected_dir
         assert path.exists()
 
+    def test_fallback_keeps_projects_apart(self, tmp_path, monkeypatch):
+        """两个目录都不可写的工程,在公共目录里不能互相读到对方的快照。"""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        projects = []
+        for name in ("a", "b"):
+            project = tmp_path / name
+            project.mkdir()
+            (project / ".vmcp").write_text("占位文件,让 mkdir 失败", encoding="utf-8")
+            projects.append(str(project))
+
+        report = _empty_report(cw_count=1)
+        path = snapshot_cw(report, [_cw("Vivado 12-1411")], "impl_1", projects[0])
+        assert path.parent == tmp_path / ".claude" / "vivado-mcp"
+        assert load_snapshot("impl_1", projects[1]) == (None, [])
+        assert len(load_snapshot("impl_1", projects[0])[1]) == 1
+
     def test_corrupted_snapshot_returns_none(self, tmp_path, monkeypatch):
         """快照文件损坏时 load 返回 (None, []) 不抛异常。"""
         monkeypatch.setattr(Path, "home", lambda: tmp_path)

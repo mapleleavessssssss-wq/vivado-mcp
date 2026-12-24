@@ -19,6 +19,7 @@ from vivado_mcp.analysis.suggestion_engine import format_suggestion, suggest_nex
 from vivado_mcp.analysis.timing_evidence import (
     MAX_REPORT_BYTES,
     compare_timing_baseline,
+    constraint_gaps,
     format_readiness_evidence,
     make_timing_evidence,
     physical_design_stage,
@@ -227,6 +228,9 @@ def _format_timing_result(
         output = f"=== 时序分析摘要 === 状态: {label}\n" + output.split("\n", 1)[1]
     if evidence["diagnostics"]:
         output += "\n[DEGRADED] " + "；".join(evidence["diagnostics"])
+    gaps = constraint_gaps(raw)
+    if gaps:
+        output += "\n[WARN] 约束不完整: " + "；".join(gaps)
     output += f"\n证据判定: {evidence['verdict']['status']}；不代表完整签核。"
     if report.source_stage == "unknown":
         output += "\n[DEGRADED] 报告头未提供可确认的设计阶段；run 完成状态不能替代当前设计阶段。"
@@ -553,12 +557,14 @@ async def get_pre_commit_summary(
 
     # 2. 时序
     timing = None
+    gaps: list[str] = []
     try:
         tr = await session.execute(
             "report_timing_summary -return_string", timeout=60.0
         )
         if not tr.is_error:
             timing = parse_timing_summary(tr.output)
+            gaps = constraint_gaps(tr.output)
             if timing.summary.parse_status != "ok":
                 # NA / 格式不识别:全零占位摘要不能进 commit 摘要(会撒谎),
                 # 计入采样失败 → verdict 降级 DEGRADED
@@ -585,11 +591,11 @@ async def get_pre_commit_summary(
         if not ur.is_error:
             util = parse_utilization(ur.output)
             if util.parse_error:
-                # 格式不识别:空 resources 不能静默跳过资源段(会假 READY),
+                # 格式不识别或缺行:不能静默跳过(会假 READY),
                 # 比照时序分支计入采样失败 → verdict 降级 DEGRADED
-                sample_failures.append("资源解析降级(格式不识别)")
+                reason = "部分资源行读不出" if util.resources else "格式不识别"
+                sample_failures.append(f"资源解析降级({reason})")
                 logger.warning("pre_commit 资源报告解析降级: %s", util.parse_error)
-                util = None
         else:
             sample_failures.append(f"资源 rc={ur.return_code}")
     except Exception as e:
@@ -622,6 +628,7 @@ async def get_pre_commit_summary(
         problems.append(f"{errs} 条 ERROR")
     if cws > 5:
         problems.append(f"{cws} 条 CW")
+    problems.extend(gaps)
 
     if problems:
         verdict = "BLOCK" if (timing and timing.summary.timing_met is False) or errs > 0 else "WARN"
@@ -647,14 +654,15 @@ async def get_pre_commit_summary(
             f"失败端点 `{s.failing_endpoints}/{s.total_endpoints}`"
         )
     if util and util.resources:
-        # 挑最关心的 5 种
+        # 挑最关心的几种;同一资源在 7 系列 / UltraScale / Versal 上名称不同
         core = {r.name: r for r in util.resources}
         nice = []
-        for name in ("Slice LUTs", "Slice Registers", "Block RAM Tile", "DSPs", "Bonded IOB"):
-            for full_name, row in core.items():
-                if name.lower() in full_name.lower():
-                    nice.append(f"`{full_name}` {row.used}/{row.available} ({row.percent:.1f}%)")
-                    break
+        for names in (("Slice LUTs", "CLB LUTs"),
+                      ("Slice Registers", "CLB Registers", "Registers"),
+                      ("Block RAM Tile",), ("URAM",), ("DSPs", "DSP Slices"), ("Bonded IOB",)):
+            row = next((core[name] for name in names if name in core), None)
+            if row:
+                nice.append(f"`{row.name}` {row.used}/{row.available} ({row.percent:.1f}%)")
         if nice:
             out.append("- 资源: " + "; ".join(nice))
     if errs >= 0 or cws >= 0:

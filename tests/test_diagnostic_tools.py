@@ -552,6 +552,126 @@ class TestCompareWithLast:
         fallback = tmp_path / ".claude" / "vivado-mcp" / "last_cw_impl_1.json"
         assert fallback.exists()
 
+    async def _call(self, outputs, **kwargs):
+        from vivado_mcp.tools.diagnostic_tools import get_critical_warnings
+
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[
+            out if isinstance(out, TclResult) else _make_tcl_result(out) for out in outputs
+        ])
+        with patch(
+            "vivado_mcp.tools.diagnostic_tools._require_session", return_value=session
+        ):
+            return await get_critical_warnings(
+                run_name="impl_1", ctx=_mock_context(session), **kwargs
+            )
+
+    async def _save_two_cws(self, proj):
+        """存一份有 2 条 CW 的基线,返回快照路径。"""
+        await self._call([
+            "VMCP_DIAG:errors=0,critical_warnings=2,warnings=0",
+            "VMCP_CW:1|CRITICAL WARNING: [Vivado 12-1411] GT conflict.\n"
+            "VMCP_CW:2|CRITICAL WARNING: [DRC BIVC-1] bank 14.\nVMCP_CW_DONE",
+            f"VMCP_PROJDIR:{proj}",
+        ])
+        return proj / ".vmcp" / "last_cw_impl_1.json"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("extracted", [
+        _make_tcl_result("ERROR: couldn't open runme.log", return_code=1),
+        _make_tcl_result("VMCP_CW:1|CRITICAL WARNING: [DRC BIVC-1] bank 14.\nVMCP_CW_DONE"),
+        _make_tcl_result("VMCP_CW_ERROR:runme.log not found at C:/p/runme.log"),
+    ], ids=["tcl_error", "partial", "log_gone"])
+    async def test_incomplete_extraction_is_not_a_fix(self, tmp_path, monkeypatch, extracted):
+        """日志里仍有 2 条 CW,只是详情没读全:不能说已消除,也不能覆盖基线。"""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        snapshot = await self._save_two_cws(proj)
+        before = snapshot.read_text(encoding="utf-8")
+
+        result = await self._call([
+            "VMCP_DIAG:errors=0,critical_warnings=2,warnings=0", extracted,
+            f"VMCP_PROJDIR:{proj}",
+        ], compare_with_last=True)
+        assert "发现 2 条 CRITICAL WARNING" in result
+        assert "修复方向正确" not in result
+        assert "已消除" not in result
+        assert "未读全" in result
+        assert snapshot.read_text(encoding="utf-8") == before
+
+    @pytest.mark.asyncio
+    async def test_failed_error_extraction_is_reported(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        result = await self._call([
+            "VMCP_DIAG:errors=1,critical_warnings=0,warnings=0",
+            _make_tcl_result("ERROR: couldn't open runme.log", return_code=1),
+            "VMCP_PROJDIR:NONE",
+        ])
+        assert "发现 1 条 ERROR" in result
+        assert "未读全" in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["place_design ERROR", "Running place_design..."])
+    async def test_unfinished_run_without_cw_is_not_a_fix(self, tmp_path, monkeypatch, status):
+        """run 提前失败或还在跑,日志里一条 CW 都没来得及出现:不能当成全部修好。"""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        snapshot = await self._save_two_cws(proj)
+        before = snapshot.read_text(encoding="utf-8")
+
+        result = await self._call([
+            "VMCP_DIAG:errors=0,critical_warnings=0,warnings=0", f"VMCP_PROJDIR:{proj}",
+            f"VMCP_TAIL:status={status}\nVMCP_TAIL_LINE:9|Phase 1\nVMCP_TAIL_DONE",
+        ], compare_with_last=True)
+        assert status in result
+        assert "修复方向正确" not in result
+        assert "已消除" not in result
+        assert snapshot.read_text(encoding="utf-8") == before
+
+    @pytest.mark.asyncio
+    async def test_completed_run_without_cw_is_a_fix(self, tmp_path, monkeypatch):
+        """run 正常完成且 CW 归零:仍然要报告已消除,并更新基线。"""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        snapshot = await self._save_two_cws(proj)
+        result = await self._call([
+            "VMCP_DIAG:errors=0,critical_warnings=0,warnings=0", f"VMCP_PROJDIR:{proj}",
+            "VMCP_TAIL:status=route_design Complete!\nVMCP_TAIL_LINE:9|done\nVMCP_TAIL_DONE",
+        ], compare_with_last=True)
+        assert "已消除 2 条" in result
+        assert json.loads(snapshot.read_text(encoding="utf-8"))["raw_cws"] == []
+
+    @pytest.mark.asyncio
+    async def test_fewer_cws_with_errors_carries_a_caveat(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        proj = tmp_path / "proj"
+        proj.mkdir()
+        await self._save_two_cws(proj)
+        result = await self._call([
+            "VMCP_DIAG:errors=1,critical_warnings=0,warnings=0",
+            "VMCP_RUNLOG_ERR:5|ERROR: [Common 17-39] failed\nVMCP_RUNLOG_ERR_DONE",
+            f"VMCP_PROJDIR:{proj}",
+        ], compare_with_last=True)
+        assert "可能提前中止" in result
+
+    @pytest.mark.asyncio
+    async def test_unknown_project_is_not_compared(self, tmp_path, monkeypatch):
+        """查不到工程目录时,公共目录里的快照可能属于别的工程。"""
+        monkeypatch.setattr(Path, "home", lambda: tmp_path)
+        cw = "VMCP_CW:1|CRITICAL WARNING: [Vivado 12-1411] project A.\nVMCP_CW_DONE"
+        await self._call([
+            "VMCP_DIAG:errors=0,critical_warnings=1,warnings=0", cw, "VMCP_PROJDIR:NONE",
+        ])
+        result = await self._call([
+            "VMCP_DIAG:errors=0,critical_warnings=1,warnings=0",
+            cw.replace("project A", "project B"), "VMCP_PROJDIR:NONE",
+        ], compare_with_last=True)
+        assert "已消除" not in result
+        assert "无法确认" in result
+
 
 # ====================================================================== #
 #  verify_io_placement_tool 测试
@@ -613,6 +733,26 @@ class TestVerifyIoPlacement:
             )
 
         assert "未添加任何 XDC" in result
+
+    @pytest.mark.asyncio
+    async def test_unreadable_xdc_is_reported_with_readable_one(self, tmp_path):
+        """一个 XDC 读不到时,只核对了另一个文件,不能说全部正确。"""
+        from vivado_mcp.tools.diagnostic_tools import verify_io_placement_tool
+
+        good = tmp_path / "good.xdc"
+        good.write_text("set_property PACKAGE_PIN AA2 [get_ports {led[0]}]\n", encoding="utf-8")
+        missing = tmp_path / "missing.xdc"
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[
+            _make_tcl_result(f"VMCP_XDC_FILE:{good}\nVMCP_XDC_FILE:{missing}"),
+            _make_tcl_result(_load_fixture("sample_report_io.txt")),
+        ])
+        with patch("vivado_mcp.tools.diagnostic_tools._require_session", return_value=session):
+            result = await verify_io_placement_tool(ctx=_mock_context(session))
+
+        assert "匹配正确:      1" in result
+        assert "均正确" not in result
+        assert "missing.xdc" in result
 
 
 # ====================================================================== #
@@ -1435,6 +1575,49 @@ class TestNonStandardFallback:
         assert "messageDb 显示无" in result
         assert "1500" in result
         assert "ASCII" in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["synth_design ERROR", "Synthesis Aborted"])
+    async def test_failed_run_without_known_keyword_is_not_clean(self, status):
+        """run 已失败、日志里又没有认识的关键词:要说原因未找到,不能说没有问题。"""
+        from vivado_mcp.tools.diagnostic_tools import get_critical_warnings
+
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[
+            _make_tcl_result("VMCP_DIAG:errors=0,critical_warnings=0,warnings=2"),
+            _make_tcl_result("VMCP_PROJDIR:NONE"),
+            _make_tcl_result(
+                f"VMCP_TAIL:status={status}\n"
+                "VMCP_TAIL_LINE:50|Phase 1.5 GENERATE_TARGET\nVMCP_TAIL_DONE\n"
+            ),
+        ])
+        with patch(
+            "vivado_mcp.tools.diagnostic_tools._require_session", return_value=session
+        ):
+            result = await get_critical_warnings(
+                run_name="synth_1", ctx=_mock_context(session)
+            )
+        assert "未发现 ERROR 或 CRITICAL WARNING。" not in result
+        assert status in result
+        assert "失败原因" in result
+
+    @pytest.mark.asyncio
+    async def test_unreadable_run_status_is_stated(self):
+        from vivado_mcp.tools.diagnostic_tools import get_critical_warnings
+
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[
+            _make_tcl_result("VMCP_DIAG:errors=0,critical_warnings=0,warnings=2"),
+            _make_tcl_result("VMCP_PROJDIR:NONE"),
+            TimeoutError("tail timeout"),
+        ])
+        with patch(
+            "vivado_mcp.tools.diagnostic_tools._require_session", return_value=session
+        ):
+            result = await get_critical_warnings(
+                run_name="synth_1", ctx=_mock_context(session)
+            )
+        assert "run 状态: 无法读取" in result
 
     @pytest.mark.asyncio
     async def test_no_nonstandard_when_status_is_complete(self):

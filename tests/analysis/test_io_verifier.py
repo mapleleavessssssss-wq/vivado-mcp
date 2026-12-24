@@ -335,3 +335,44 @@ class TestFormatOutput:
         json_str = json.dumps(d, ensure_ascii=False)
         assert isinstance(json_str, str)
         assert "CRITICAL" in json_str
+
+
+class TestUnverifiedPortsAreNotReportedCorrect:
+    """没核对到的端口和没读到的文件不能算"全部正确"。"""
+
+    def test_missing_port_is_listed_and_not_all_correct(self):
+        """report_io 按引脚列出时(Vivado 2019.1),未放置的端口不会出现。"""
+        report = _make_report([_make_gpio_port("clk", "W5")])
+        result = verify_io_placement(
+            [_make_constraint("clk", "W5"), _make_constraint("led[3]", "V19", "C:/p/b.xdc")],
+            report,
+        )
+        output = format_io_verification(result)
+
+        assert "均正确" not in output
+        assert "led[3]" in output
+        assert "V19" in output
+        assert "C:/p/b.xdc" in output
+
+    def test_missing_port_is_listed_next_to_mismatches(self):
+        report = _make_report([_make_gpio_port("clk", "W5")])
+        result = verify_io_placement(
+            [_make_constraint("clk", "A1"), _make_constraint("led[3]", "V19")], report,
+        )
+        output = format_io_verification(result)
+        assert "WARNING 不匹配" in output
+        assert "led[3]" in output
+
+    def test_unread_xdc_blocks_all_correct(self):
+        report = _make_report([_make_gpio_port("clk", "W5")])
+        result = verify_io_placement([_make_constraint("clk", "W5")], report)
+        output = format_io_verification(result, ["C:/p/lost.xdc: No such file"])
+
+        assert "均正确" not in output
+        assert "C:/p/lost.xdc" in output
+
+    def test_not_found_ports_in_dict(self):
+        result = verify_io_placement([_make_constraint("a", "A1")], _make_report([]))
+        assert result.to_dict()["not_found_ports"] == [
+            {"port": "a", "expected_pin": "A1", "source": "C:/proj/pins.xdc"}
+        ]

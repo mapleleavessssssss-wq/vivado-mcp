@@ -419,9 +419,10 @@ async def get_critical_warnings(
     2. ``sim_*`` simulation fileset:改去 tail ``<proj>.sim/<sim_fs>/*/xsim/*.log``
        (Vivado launch_simulation 的真错误位置,**不在** runme.log),扫非标
        关键词,自动暴露 xvlog 未找到等子进程错误。
-    3. 任何 run:无论结果如何,都会静默把本次 CW 列表写快照(存到项目目录 ``.vmcp/`` 下,
+    3. 任何 run:静默把本次 CW 列表写快照(存到项目目录 ``.vmcp/`` 下,
        或 fallback 到 ``~/.claude/vivado-mcp/``)。启用 ``compare_with_last=True`` 时,
-       读上次快照与本次对比,报告消除/新增/仍存在的条目。(sim 模式不写快照)
+       读上次快照与本次对比,报告消除/新增/仍存在的条目。CW 详情没读全、或日志里
+       没有任何 CW 而 run 又没有完成时,不写快照也不对比。(sim 模式不写快照)
 
     Args:
         run_name: run / fileset 名称(如 ``synth_1`` / ``impl_1`` / ``sim_1``),
@@ -477,6 +478,8 @@ async def get_critical_warnings(
     error_groups = []
     cw_groups = []
     cw_list = []
+    notes: list[str] = []  # 详情没读全等情况,附在主报告后
+    not_comparable = ""  # 非空时说明为什么本次 CW 列表不能当快照或参与差分
 
     if errors > 0:
         try:
@@ -485,6 +488,11 @@ async def get_critical_warnings(
             )
             err_list = parse_errors(err_result.output)
             error_groups = group_warnings(err_list)
+            if err_result.is_error or len(err_list) != errors:
+                notes.append(
+                    f"ERROR 详情未读全: 日志中有 {errors} 条,只提取到 {len(err_list)} 条"
+                    f"(rc={err_result.return_code})。"
+                )
         except Exception as e:
             return f"[ERROR] 提取 ERROR 详情失败: {e}"
 
@@ -495,10 +503,17 @@ async def get_critical_warnings(
             )
             cw_list = parse_critical_warnings(cw_result.output)
             cw_groups = group_warnings(cw_list)
+            # 计数和提取逐行匹配同一个日志,条数不同就是没读全(或日志正在变化)
+            if cw_result.is_error or len(cw_list) != cw_count:
+                not_comparable = (
+                    f"CRITICAL WARNING 详情未读全: 日志中有 {cw_count} 条,"
+                    f"只提取到 {len(cw_list)} 条(rc={cw_result.return_code})。"
+                )
+                notes.append(not_comparable)
         except Exception as e:
             return f"[ERROR] 提取 CRITICAL WARNING 详情失败: {e}"
 
-    # 第三步:构造 Report,写快照(无论 compare_with_last 与否,总是写)
+    # 第三步:构造 Report
     report = WarningReport(
         errors=errors,
         critical_warnings=cw_count,
@@ -510,33 +525,41 @@ async def get_critical_warnings(
     # 查项目目录,失败走 fallback
     project_dir = await _get_project_dir(session)
 
-    # 读上次快照(diff 时要用,所以要在覆盖前读)
-    prev_report, prev_cws = (None, [])
-    if compare_with_last:
-        prev_report, prev_cws = load_snapshot(run_name, project_dir)
-
-    # 写本次快照(失败只警告,不打断主流程 —— 按铁律 1.4 要打印具体原因)
-    try:
-        snapshot_cw(report, cw_list, run_name, project_dir)
-    except (OSError, PermissionError, ValueError) as e:
-        logger.warning(
-            "保存 CW 快照失败(run=%s, project_dir=%s): %s",
-            run_name,
-            project_dir,
-            e,
-        )
-
     # 第四步:errors=0 且 cw=0 时,tail runme.log 兜底扫非标错误
     # 解决 0.3.13 实战发现的"中文路径 TclStackFree → messageDb 看不见"漏报
     nonstandard_section = ""
+    status = ""
+    run_failed = False
     if errors == 0 and cw_count == 0:
         status, nonstandard_section = await _scan_runme_nonstandard(
             session, run_name, tail_n
         )
         # 只有 STATUS 含 ERROR 关键字且确实命中关键词时才展示,避免对健康 run 误报
-        if nonstandard_section and "ERROR" not in status.upper() \
-                and "ABORT" not in status.upper():
+        run_failed = "ERROR" in status.upper() or "ABORT" in status.upper()
+        if not run_failed:
             nonstandard_section = ""
+        # 失败、仍在运行或状态未知的 run,日志可能还没走到会报 CW 的阶段
+        if run_failed or "COMPLETE" not in status.upper():
+            not_comparable = (
+                f"run 状态为 {status or '未知'},日志中没有 CW 不代表问题已修复。"
+            )
+
+    # 读上次快照要在覆盖前;列表不完整时两件事都不做,免得把好的基线覆盖掉
+    prev_report, prev_cws = (None, [])
+    if not not_comparable:
+        if compare_with_last and project_dir:
+            prev_report, prev_cws = load_snapshot(run_name, project_dir)
+
+        # 写本次快照(失败只警告,不打断主流程 —— 按铁律 1.4 要打印具体原因)
+        try:
+            snapshot_cw(report, cw_list, run_name, project_dir)
+        except (OSError, PermissionError, ValueError) as e:
+            logger.warning(
+                "保存 CW 快照失败(run=%s, project_dir=%s): %s",
+                run_name,
+                project_dir,
+                e,
+            )
 
     # 第五步:格式化主报告 —— 无 CW 无 ERROR 的短路分支
     if errors == 0 and cw_count == 0:
@@ -546,16 +569,38 @@ async def get_critical_warnings(
                 f"!! Vivado messageDb 显示无 ERROR/CW,但日志末尾发现非标错误 !!\n\n"
                 + nonstandard_section
             )
+        elif run_failed:
+            main = (
+                f"诊断概览: errors=0, critical_warnings=0, warnings={w_count}\n"
+                f"!! run 已失败(状态: {status}),但日志中没有 ERROR/CRITICAL WARNING 行 !!\n"
+                f"末尾 {tail_n} 行也没有已知的非标错误关键词,失败原因尚未找到。\n"
+                "建议: 调大 tail_n 重试,或用 get_run_progress 查看日志末尾。"
+            )
         else:
             main = (
                 f"诊断概览: errors=0, critical_warnings=0, warnings={w_count}\n"
-                "未发现 ERROR 或 CRITICAL WARNING。"
+                "未发现 ERROR 或 CRITICAL WARNING。\n"
+                f"run 状态: {status or '无法读取,不能据此认定 run 已成功'}"
             )
     else:
         main = format_warning_report(report)
+    if notes:
+        main += "\n\n" + "\n".join(f"[WARN] {note}" for note in notes)
 
     # 第六步:追加差分报告(仅当 compare_with_last 启用)
     if compare_with_last:
+        if not_comparable:
+            return (
+                main
+                + "\n\n=== CW 差分报告 ===\n"
+                f"本次不对比,上次快照保留不变: {not_comparable}"
+            )
+        if not project_dir:
+            return (
+                main
+                + "\n\n=== CW 差分报告 ===\n"
+                "未能读取工程目录,无法确认上次快照属于当前工程,本次不对比。"
+            )
         if prev_report is None:
             return (
                 main
@@ -564,7 +609,11 @@ async def get_critical_warnings(
                 "就能看到修复效果了。"
             )
         diff = diff_warnings(prev_cws, cw_list)
-        return main + "\n\n" + format_diff_report(diff)
+        caveat = (
+            f"[WARN] 本次日志有 {errors} 条 ERROR,run 可能提前中止;CW 变少不一定是修复生效。\n"
+            if errors > 0 else ""
+        )
+        return main + "\n\n" + caveat + format_diff_report(diff)
 
     return main
 
@@ -603,7 +652,7 @@ async def verify_io_placement_tool(
         try:
             xdc_constraints.extend(parse_xdc_file(xdc_path))
         except (FileNotFoundError, OSError) as e:
-            read_errors.append(f"  {xdc_path}: {e}")
+            read_errors.append(f"{xdc_path}: {e}")
 
     if not xdc_constraints:
         msg = (
@@ -611,7 +660,7 @@ async def verify_io_placement_tool(
             f"已扫描文件: {len(xdc_paths)} 个"
         )
         if read_errors:
-            msg += "\n读取失败:\n" + "\n".join(read_errors)
+            msg += "\n读取失败:\n" + "\n".join(f"  {item}" for item in read_errors)
         return msg
 
     # 第二步：获取 report_io
@@ -636,7 +685,7 @@ async def verify_io_placement_tool(
 
     # 第三步：对比验证
     verification = verify_io_placement(xdc_constraints, io_report)
-    return format_io_verification(verification)
+    return format_io_verification(verification, read_errors)
 
 
 @mcp.tool()

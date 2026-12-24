@@ -167,28 +167,24 @@ def test_no_table_keeps_plain_empty_message():
     assert "未解析到" in text
 
 
-# -- 表头可识别但行名不在收录集(如 UltraScale 命名)---------------------------- #
+# -- 表头可识别但行名不在收录集 ------------------------------------------------ #
 
-SAMPLE_ULTRASCALE = """
-1. CLB Logic
-------------
-
+SAMPLE_UNKNOWN_NAMES = """
 +----------------------------+------+-------+-----------+-------+
 |          Site Type         | Used | Fixed | Available | Util% |
 +----------------------------+------+-------+-----------+-------+
-| CLB LUTs                   | 1440 |     0 |    230400 |  0.63 |
-| CLB Registers              | 2200 |     0 |    460800 |  0.48 |
+| Unknown Site               | 1440 |     0 |    230400 |  0.63 |
 +----------------------------+------+-------+-----------+-------+
 """
 
 
 def test_known_header_zero_rows_sets_parse_error():
-    """表头可识别但零行命中(UltraScale 'CLB LUTs' 命名)→ 置 parse_error,
-    文案提示可能是非 7 系列命名并建议 run_tcl 看原文,而非误导性"请确认已跑过综合"。"""
-    r = parse_utilization(SAMPLE_ULTRASCALE)
+    """表头可识别但零行命中 → 置 parse_error,
+    文案提示命名差异并建议 run_tcl 看原文,而非误导性"请确认已跑过综合"。"""
+    r = parse_utilization(SAMPLE_UNKNOWN_NAMES)
     assert r.resources == []
     assert r.parse_error != ""
-    assert "非 7 系列" in r.parse_error
+    assert "命名差异" in r.parse_error
     assert "run_tcl" in r.parse_error
     text = format_utilization_report(r)
     assert "[DEGRADED]" in text
@@ -205,9 +201,9 @@ def test_two_parse_error_messages_are_distinct():
         "+------------+------+\n"
     )
     r_header = parse_utilization(weird_header)
-    r_rows = parse_utilization(SAMPLE_ULTRASCALE)
+    r_rows = parse_utilization(SAMPLE_UNKNOWN_NAMES)
     assert "格式不识别" in r_header.parse_error
-    assert "非 7 系列" not in r_header.parse_error
+    assert "命名差异" not in r_header.parse_error
     assert "格式不识别" not in r_rows.parse_error
 
 
@@ -276,3 +272,102 @@ def test_format_detail_true_without_bram_rows():
     text = format_utilization_report(r, detail=True)
     assert "Block RAM 明细" in text
     assert "未解析到 Block RAM 子表行" in text
+
+
+# -- 真实报告里会被静默丢掉的行 ------------------------------------------------ #
+
+_HEADER = "|          Site Type         | Used  | Fixed | Prohibited | Available | Util% |\n"
+
+# 来源:CERN eFEX 固件 v1.7.1 公开的 Vivado 2024.2 报告(xc7vx330t)
+#   top_efex_control_utilization_synth.rpt / top_efex_control_utilization_placed.rpt
+# 综合后 LUT 行带 "*" 脚注;半个 RAMB36 计 0.5 个 Tile
+REAL_7SERIES_SYNTH = _HEADER + """\
+| Slice LUTs*                | 30618 |     0 |          0 |    204000 | 15.01 |
+| Slice Registers            | 51056 |     0 |          0 |    408000 | 12.51 |
+"""
+REAL_7SERIES_PLACED = _HEADER + """\
+| Block RAM Tile    | 364.5 |     0 |          0 |       750 | 48.60 |
+|   RAMB36/FIFO*    |   355 |     0 |          0 |       750 | 47.33 |
+|   RAMB18          |    19 |     0 |          0 |      1500 |  1.27 |
+"""
+
+# 来源:hls4ml 仓库 test/pytest/test_report/Vivado/utilization_ultrascale_plus.rpt
+# 与 utilization_versal.rpt(Vivado 2024.1,xcvu13p / xcvc1902)
+REAL_ULTRASCALE_PLUS = _HEADER + """\
+| CLB LUTs                   |   91 |     0 |          0 |   1728000 | <0.01 |
+| CLB Registers              |  104 |     0 |          0 |   3456000 | <0.01 |
+| Block RAM Tile             |    1 |     0 |          0 |      2688 |  0.04 |
+|   RAMB36/FIFO*             |    1 |     0 |          0 |      2688 |  0.04 |
+|     RAMB36E2 only          |    1 |       |            |           |       |
+| URAM                       |    0 |     0 |          0 |      1280 |  0.00 |
+| DSPs                       |    1 |     0 |          0 |     12288 | <0.01 |
+"""
+REAL_VERSAL = _HEADER + """\
+| Registers                  |   56 |     0 |          0 |   1799680 | <0.01 |
+| CLB LUTs                   |   56 |     0 |          0 |    899840 | <0.01 |
+| Block RAM Tile             |    1 |     0 |          0 |       967 |  0.10 |
+|   RAMB36E5                 |    1 |     0 |          0 |       967 |  0.10 |
+|   RAMB18E5*                |    0 |     0 |          0 |      1934 |  0.00 |
+| URAM                       |    0 |     0 |          0 |       463 |  0.00 |
+| DSP Slices                 |    1 |     0 |          0 |      1968 |  0.05 |
+"""
+
+
+def test_post_synth_lut_row_with_asterisk_is_kept():
+    lut = parse_utilization(REAL_7SERIES_SYNTH).get("Slice LUTs")
+    assert lut is not None
+    assert (lut.used, lut.available, lut.percent) == (30618, 204000, 15.01)
+
+
+def test_half_bram_tile_is_kept():
+    r = parse_utilization(REAL_7SERIES_PLACED)
+    assert r.get("Block RAM Tile").used == 364.5
+    assert "364.5 / 750" in format_utilization_report(r)
+
+
+@pytest.mark.parametrize("raw,names", [
+    (REAL_ULTRASCALE_PLUS, ["CLB LUTs", "CLB Registers", "Block RAM Tile", "URAM", "DSPs"]),
+    (REAL_VERSAL, ["Registers", "CLB LUTs", "Block RAM Tile", "URAM", "DSP Slices"]),
+])
+def test_non_7series_names_are_kept(raw, names):
+    r = parse_utilization(raw)
+    assert [x.name for x in r.resources] == names
+    assert r.parse_error == ""
+
+
+def test_less_than_percent_uses_upper_bound():
+    assert parse_utilization(REAL_ULTRASCALE_PLUS).get("CLB LUTs").percent == 0.01
+
+
+def test_ultrascale_bram_detail():
+    names = [x.name for x in parse_utilization(REAL_ULTRASCALE_PLUS).bram_detail]
+    assert names == ["RAMB36/FIFO*", "RAMB36E2 only"]
+    names = [x.name for x in parse_utilization(REAL_VERSAL).bram_detail]
+    assert names == ["RAMB36E5", "RAMB18E5*"]
+
+
+@pytest.mark.parametrize("raw,old,new", [
+    (REAL_7SERIES_SYNTH, "| 15.01 |", "| 97.55 |"),
+    (REAL_7SERIES_PLACED, "| 48.60 |", "| 95.00 |"),
+    (REAL_ULTRASCALE_PLUS, "1728000 | <0.01 |", "1728000 | 97.55 |"),
+])
+def test_nearly_full_resource_is_reported(raw, old, new):
+    """这些行以前会消失,资源快用完时也不告警。"""
+    text = format_utilization_report(parse_utilization(raw.replace(old, new)))
+    assert "[CRITICAL]" in text
+
+
+@pytest.mark.parametrize("percent,flag", [
+    ("69.99", ""), ("70.00", "[WARN]"), ("89.99", "[WARN]"), ("90.00", "[CRITICAL]"),
+])
+def test_threshold_boundaries(percent, flag):
+    text = format_utilization_report(
+        parse_utilization(REAL_7SERIES_SYNTH.replace("15.01", percent)))
+    lut_line = next(line for line in text.splitlines() if "Slice LUTs" in line)
+    assert lut_line.endswith(flag or "%)")
+
+
+def test_unreadable_core_row_is_reported_not_dropped():
+    r = parse_utilization(REAL_7SERIES_SYNTH.replace("| 30618 |", "|   n/a |"))
+    assert "Slice LUTs" in r.parse_error
+    assert "[DEGRADED]" in format_utilization_report(r)
