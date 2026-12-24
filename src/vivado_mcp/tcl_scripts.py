@@ -143,6 +143,32 @@ foreach __v {::env(VMCP_SPAWN_TOKEN) ::VMCP_SPAWN_TOKEN} {
 puts "VMCP_PROC_SPAWN:[join $__spawn { }]"
 """
 
+# 从 JTAG 链上选要编程的 FPGA,结果放进 dev。调用前先设 __bit_part(比特流的器件型号,可为空)。
+# Zynq 链上还有 arm_dap,常排在第一个,不能编程。链上有多个 FPGA 时选型号与比特流一致的;
+# 都对不上就用第一个,由 Vivado 核对 IDCODE。
+# 器件名形如 xc7z020_1、xczu9_0,去掉序号后是比特流型号的开头;后面紧跟数字的不算,
+# 否则 xczu1 会匹配 xczu19eg。最后按名字重新取一次,保证 dev 是 hw_device 对象。
+SELECT_HW_DEVICE = """\
+set __fpgas [list]
+foreach __d [get_hw_devices] {
+    if {![string match -nocase "arm_dap*" $__d]} { lappend __fpgas "$__d" }
+}
+if {[llength $__fpgas] == 0} {
+    error "JTAG 链上没有可编程的 FPGA。检测到的器件: [get_hw_devices]"
+}
+set __name [lindex $__fpgas 0]
+foreach __d $__fpgas {
+    regsub {_\\d+$} $__d {} __model
+    set __n [string length $__model]
+    if {[string equal -nocase -length $__n $__model $__bit_part]
+            && ![string is digit -strict [string index $__bit_part $__n]]} {
+        set __name $__d
+        break
+    }
+}
+set dev [lindex [get_hw_devices $__name] 0]
+"""
+
 # --------------------------------------------------------------------------- #
 #  提取 CRITICAL WARNING 详情：逐行扫描 runme.log，只输出 CW 行
 #  格式：VMCP_CW:行号|原始文本

@@ -33,7 +33,7 @@
 | `run_implementation` | 运行实现，即布局布线 |
 | `get_run_progress` | 查看进行到哪个阶段，以及日志的最后几行。日志超过 2 分钟没有更新时，会提示可能卡住了 |
 | `generate_bitstream` | 生成比特流。发现严重警告时默认停止，确认没有风险后可以用 `force=True` 继续 |
-| `program_device` | 通过 JTAG 把比特流下载到 FPGA，掉电后会丢失 |
+| `program_device` | 通过 JTAG 把比特流下载到 FPGA，掉电后会丢失。链上有多个器件时，选型号与比特流一致的 FPGA |
 
 ### 了解工程
 

@@ -11,10 +11,12 @@ GUI 模式下 Vivado 界面保持响应。
 
 import asyncio
 import logging
+import re
 import time
 
 from mcp.server.mcpserver import Context
 
+from vivado_mcp.analysis.bit_header_parser import parse_bit
 from vivado_mcp.analysis.warning_parser import parse_diag_counts, parse_pre_bitstream
 from vivado_mcp.server import _no_session, _require_session, _safe_execute, mcp
 from vivado_mcp.tcl_scripts import (
@@ -23,6 +25,7 @@ from vivado_mcp.tcl_scripts import (
     LAUNCH_RUN_IF_IDLE,
     POLL_RUN_STATUS,
     QUERY_FILESET_OVERRIDES,
+    SELECT_HW_DEVICE,
 )
 from vivado_mcp.vivado.base_session import SessionBusyError
 from vivado_mcp.vivado.tcl_utils import to_tcl_path, validate_identifier
@@ -598,9 +601,10 @@ async def program_device(
     """编程 FPGA 设备。封装 open_hw_manager → connect → program 多步操作。
 
     只烧 .bit 进 FPGA(掉电即丢)。要掉电自启动须烧 SPI flash,见下面配方。
+    JTAG 链上有多个器件时,选型号与比特流一致的 FPGA,跳过 Zynq 的 arm_dap。
 
     **烧 flash 配方(2019.1,run_tcl 逐步执行)**:
-    1. 查 flash 型号: ``get_cfgmem_parts -of [lindex [get_hw_devices] 0]``
+    1. 查 flash 型号: ``get_cfgmem_parts -of [get_hw_devices xc*]``
        (或按板上 flash 用 -filter 选,如 mt25ql128-spi-x1_x2_x4)
     2. 生成 .mcs: ``write_cfgmem -format mcs -size 16 -interface SPIx4
        -loadbit {up 0x0 <top>.bit} -force out.mcs``
@@ -614,7 +618,7 @@ async def program_device(
 
     Args:
         bitstream_path: 比特流文件路径（.bit 文件）。
-        target: 目标设备过滤器，默认 "*"（第一个可用设备）。
+        target: 下载器(hw_target)过滤器，默认 "*"（第一个可用的）。
         hw_server_url: 硬件服务器地址，默认 "localhost:3121"。
         session_id: 目标会话 ID。
     """
@@ -657,16 +661,26 @@ async def program_device(
         return _no_session(ctx, session_id)
 
     bit_tcl = to_tcl_path(bitstream_path)
+    try:
+        header = await asyncio.to_thread(parse_bit, bitstream_path)
+        # 只留型号本身(xc7z020clg400、xczu9eg),也避免把文件里的其他字符带进 Tcl
+        bit_part = re.match(r"[A-Za-z0-9]*", header.part_normalized).group()
+    except (OSError, ValueError) as e:
+        logger.warning("读不出比特流的器件型号,不按型号选器件: %s", e)
+        bit_part = ""
 
     tcl = (
         f'open_hw_manager\n'
         f'connect_hw_server -url {hw_server_url}\n'
         f'open_hw_target [lindex [get_hw_targets {target}] 0]\n'
-        f'set dev [lindex [get_hw_devices] 0]\n'
+        f'set __bit_part "{bit_part}"\n'
+        f'{SELECT_HW_DEVICE}'
         f'current_hw_device $dev\n'
         f'set_property PROGRAM.FILE {bit_tcl} $dev\n'
         f'program_hw_devices $dev\n'
-        f'puts "编程完成: $dev"'
+        f'puts "编程完成: $dev"\n'
+        f'if {{[llength [get_hw_devices]] > 1}} '
+        f'{{ puts "JTAG 链上的全部器件: [get_hw_devices]" }}'
     )
 
     return await _safe_execute(session, tcl, 60.0, "编程设备失败")

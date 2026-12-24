@@ -33,7 +33,7 @@ Power, DRC, clock and methodology reports have no dedicated tool. Use `run_tcl("
 | `run_implementation` | Runs implementation (place and route) |
 | `get_run_progress` | Shows the current phase and the last lines of the log. If the log hasn't changed for more than 2 minutes, it warns that the run may be stuck |
 | `generate_bitstream` | Generates the bitstream. Stops by default if there are critical warnings. Use `force=True` to continue once you are sure it is safe |
-| `program_device` | Loads the bitstream into the FPGA over JTAG. The design is lost when the board is powered off |
+| `program_device` | Loads the bitstream into the FPGA over JTAG. The design is lost when the board is powered off. If the chain has several devices, it picks the FPGA that matches the bitstream |
 
 ### Understand a project
 

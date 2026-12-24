@@ -22,6 +22,8 @@
   其中一个再也关不掉。关闭会话的同时又用同名启动,也不再丢失新会话。
 - `start_session` 途中取消请求或断开客户端时,已启动的 Vivado 会立刻关掉,以前会一直留在后台。
   Windows 上强制关闭 Tcl 模式的会话时,`vivado.bat` 启动的 `vivado.exe` 也会一起结束。
+- `program_device` 会跳过 Zynq 的 `arm_dap`。JTAG 链上有多个 FPGA 时,选型号与比特流一致的,并列出链上的
+  全部器件。以前总是用第一个,Zynq 板子上可能选到不能编程的 `arm_dap`。
 - `get_ip_status` 按 Vivado 的真实表格解析,没有明确标为最新的 IP 都会列出,不再误报“全部最新”;
   `Unlocked` 不再算作锁定。
 - 资源报告支持 UltraScale、UltraScale+ 和 Versal 的行名,以及 `Slice LUTs*`、半个 BRAM 和 `<0.01`。
