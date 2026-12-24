@@ -9,6 +9,7 @@
 import asyncio
 import logging
 import re
+from collections import defaultdict
 from typing import Literal
 
 from vivado_mcp.vivado.base_session import BaseSession
@@ -111,7 +112,11 @@ class SessionManager:
         # 已退出会话:session_id → (会话对象, 退出诊断),按退出先后排列。
         # 对象留着是因为外层进程和临时脚本要等 stop 才清理。
         self._dead: dict[str, tuple[BaseSession, dict]] = {}
-        self._evicting: set[asyncio.Task[None]] = set()
+        self._evicting: set[asyncio.Task] = set()
+        # 同一个 id 的启动和关闭依次进行。并发的话会启动两个 Vivado,先登记的那个
+        # 被后一个覆盖,从此没人能关掉它。
+        self._locks: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._starting: set[asyncio.Task] = set()
 
     @property
     def default_vivado_path(self) -> str:
@@ -146,20 +151,24 @@ class SessionManager:
     def _stop_in_background(self, session_id: str, session: BaseSession) -> None:
         """被淘汰的记录仍要 stop(外层进程可能还在)。_retire 是同步的,只能排任务。"""
         try:
-            loop = asyncio.get_running_loop()
+            asyncio.get_running_loop()
         except RuntimeError:
             logger.warning("没有事件循环,未能清理被淘汰的会话 '%s'", session_id)
             return
-        task = loop.create_task(self._stop_quietly(session_id, session))
+        self._cleanup_task(session_id, session)
+
+    def _cleanup_task(self, session_id: str, session: BaseSession) -> asyncio.Task[None]:
+        task = asyncio.create_task(self._stop_quietly(session_id, session))
         self._evicting.add(task)
         task.add_done_callback(self._evicting.discard)
+        return task
 
     @staticmethod
     async def _stop_quietly(session_id: str, session: BaseSession) -> None:
         try:
             await session.stop()
         except Exception as e:
-            logger.warning("清理已退出的会话 '%s' 失败: %s", session_id, e)
+            logger.warning("清理会话 '%s' 失败: %s", session_id, e)
 
     def dead_report(self, session_id: str) -> dict | None:
         """取已退出会话的诊断,没有记录返回 None。"""
@@ -190,6 +199,9 @@ class SessionManager:
     ) -> tuple[BaseSession, str]:
         """启动新会话或返回已有会话。
 
+        同一个 id 正在启动时,后来的调用等它完成并返回同一个会话。
+        调用被取消时,已启动的 Vivado 会在后台关掉。
+
         Args:
             session_id: 会话标识符。
             vivado_path: 可选的自定义 Vivado 路径（覆盖默认值）。
@@ -211,6 +223,35 @@ class SessionManager:
                 f"无效的 mode: {mode!r}。支持: {_VALID_MODES}"
             )
 
+        # 放进独立任务:请求被取消后,请求里的每个 await 都会立刻失败,清理没法在那里做。
+        task = asyncio.create_task(
+            self._start_locked(session_id, vivado_path, timeout, mode, port)
+        )
+        self._starting.add(task)
+        task.add_done_callback(self._starting.discard)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            self._cancel_start(task)
+            raise
+
+    def _cancel_start(self, task: asyncio.Task) -> None:
+        """取消启动任务,它会自己清理。close_all 等 _evicting 里的任务全部结束。"""
+        if task in self._starting:
+            self._starting.discard(task)
+            self._evicting.add(task)
+            task.add_done_callback(self._evicting.discard)
+            task.cancel()
+
+    async def _start_locked(
+        self, session_id: str, vivado_path: str | None, timeout: float, mode: str, port: int
+    ) -> tuple[BaseSession, str]:
+        async with self._locks[session_id]:
+            return await self._start(session_id, vivado_path, timeout, mode, port)
+
+    async def _start(
+        self, session_id: str, vivado_path: str | None, timeout: float, mode: str, port: int
+    ) -> tuple[BaseSession, str]:
         existing = self.get(session_id)
         if existing:
             return existing, (
@@ -219,13 +260,14 @@ class SessionManager:
 
         # 同 id 的退出记录作废。旧对象的外层进程和临时脚本要先清理。
         stale_note = ""
-        stale = self._dead.pop(session_id, None)
+        stale = self._dead.get(session_id)
         if stale is not None:
             try:
                 await stale[0].stop()
             except Exception as e:
                 logger.warning("清理已退出的旧会话 '%s' 失败: %s", session_id, e)
                 stale_note = f"\n[DEGRADED] 清理已退出的旧会话失败: {e}"
+            self._dead.pop(session_id, None)
 
         path = vivado_path or self._default_vivado_path
 
@@ -249,21 +291,16 @@ class SessionManager:
 
         try:
             banner = await session.start(timeout=timeout)
-        except Exception as e:
+        except BaseException as e:
             # 兜底清理:start 失败的 session 不会进 _sessions,此后 stop_session
             # 无从触达;若 session 自己的失败清理没兜住(或 tcl 模式半启动),
-            # 这里再调一次 stop() 收尾。原始异常原样上传。
+            # 这里再调一次 stop() 收尾。启动被取消时也走这里。原始异常原样上传。
             logger.warning(
                 "会话 '%s' 启动失败(%s: %s),执行兜底清理",
                 session_id, type(e).__name__, e,
             )
-            try:
-                await session.stop()
-            except Exception as cleanup_err:
-                logger.warning(
-                    "会话 '%s' 启动失败后的兜底清理也失败: %s",
-                    session_id, cleanup_err,
-                )
+            # 清理单独成任务,这里再被取消也不会中断它
+            await asyncio.shield(self._cleanup_task(session_id, session))
             raise
         self._sessions[session_id] = session
         # 记一份 (port, pid) 二级映射供诊断 / stop 兜底(从 session 读,不另算)
@@ -293,11 +330,15 @@ class SessionManager:
         return session
 
     async def stop_session(self, session_id: str) -> str:
-        """关闭指定会话。
+        """关闭指定会话。会话正在启动时,等启动结束再关。
 
         Returns:
             操作结果描述。
         """
+        async with self._locks[session_id]:
+            return await self._stop(session_id)
+
+    async def _stop(self, session_id: str) -> str:
         session = self._sessions.get(session_id)
         if session and not session.is_alive:
             self._retire(session_id)
@@ -332,6 +373,12 @@ class SessionManager:
 
     async def close_all(self) -> None:
         """关闭所有会话（lifespan cleanup）。"""
+        starting = list(self._starting)
+        for task in starting:
+            self._cancel_start(task)
+        if starting:
+            await asyncio.wait(starting)
+
         session_ids = list(self._sessions.keys())
         for sid in session_ids:
             session = self._sessions.pop(sid, None)
@@ -346,7 +393,7 @@ class SessionManager:
             session, _ = self._dead.pop(sid)
             await self._stop_quietly(sid, session)
         if self._evicting:
-            await asyncio.gather(*self._evicting)
+            await asyncio.gather(*self._evicting, return_exceptions=True)
 
         logger.info("所有 Vivado 会话已清理完毕。")
 

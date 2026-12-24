@@ -18,6 +18,7 @@ from vivado_mcp.vivado.base_session import (
     BaseSession,
     SessionBusyError,
     SessionState,
+    kill_process_tree,
     vivado_child_env,
 )
 from vivado_mcp.vivado.tcl_utils import (
@@ -348,6 +349,9 @@ class SubprocessSession(BaseSession):
         if not self._process:
             return
 
+        # 启动途中被取消时 Vivado 还不会处理 exit，不必等它自己退
+        grace = 0 if self._state is SessionState.STARTING else timeout
+
         # 在第一次 await 前关闭命令入口。execute 在锁内再次检查该标志，
         # 因而即使它已通过外层存活检查，也不能在 stop 开始后发送命令。
         self._closing = True
@@ -378,15 +382,20 @@ class SubprocessSession(BaseSession):
         if self.is_alive:
             try:
                 await asyncio.wait_for(
-                    self._process.wait(), timeout=timeout
+                    self._process.wait(), timeout=grace
                 )
             except asyncio.TimeoutError:
                 logger.warning(
                     "Vivado 会话 '%s' 未在 %ss 内退出，强制终止。",
-                    self.session_id, timeout,
+                    self.session_id, grace,
                 )
-                self._process.kill()
-                await self._process.wait()
+                try:
+                    await kill_process_tree(self._process, self._process.pid, timeout)
+                except asyncio.TimeoutError:
+                    logger.warning(
+                        "Vivado 进程 PID=%s 未在 %ss 内退出，可能仍在后台",
+                        self._process.pid, timeout,
+                    )
 
         self._state = SessionState.STOPPED
         self._process = None

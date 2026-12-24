@@ -18,6 +18,10 @@
   关掉,未保存的内容会丢失;现在改为接管,停止会话时只断开连接。
 - 输出中以 `Vivado` 开头的正常内容不再被删掉,例如综合策略 `Vivado Synthesis Defaults`。
 - 安装路径含中文或 `$`、`[` 等字符时,`start_session` 能正常启动 GUI 会话。以前只能等到超时。
+- 同时用同一个会话名调用两次 `start_session`,只会启动一个 Vivado,两次调用得到同一个会话。以前会启动两个,
+  其中一个再也关不掉。关闭会话的同时又用同名启动,也不再丢失新会话。
+- `start_session` 途中取消请求或断开客户端时,已启动的 Vivado 会立刻关掉,以前会一直留在后台。
+  Windows 上强制关闭 Tcl 模式的会话时,`vivado.bat` 启动的 `vivado.exe` 也会一起结束。
 - `get_ip_status` 按 Vivado 的真实表格解析,没有明确标为最新的 IP 都会列出,不再误报“全部最新”;
   `Unlocked` 不再算作锁定。
 - 资源报告支持 UltraScale、UltraScale+ 和 Versal 的行名,以及 `Slice LUTs*`、半个 BRAM 和 `<0.01`。

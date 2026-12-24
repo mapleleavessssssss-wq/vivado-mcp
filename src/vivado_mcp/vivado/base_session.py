@@ -9,8 +9,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import subprocess
 import sys
 import time
 from abc import ABC, abstractmethod
@@ -59,6 +61,27 @@ class SessionState(str, Enum):
 
 class SessionBusyError(RuntimeError):
     """上一条命令还没返回,本次命令没有发送。会话仍然有效,稍后可以重试。"""
+
+
+async def kill_process_tree(
+    proc: asyncio.subprocess.Process, pid: int, timeout: float
+) -> None:
+    """强制结束 MCP 启动的 Vivado,并等它退出。
+
+    Windows 上 ``proc`` 是 vivado.bat 的 cmd 外壳,只结束它会留下 vivado.exe,
+    所以用 ``taskkill /T`` 结束整个进程树。Unix 只结束 ``proc`` 本身,
+    vivado 包装脚本没有 exec 时可能留下子进程;主要用户在 Windows,暂不改用进程组。
+
+    Raises:
+        asyncio.TimeoutError: 超过 ``timeout`` 秒仍未退出。
+    """
+    if sys.platform == "win32":
+        subprocess.run(
+            ["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=timeout
+        )
+    else:
+        proc.kill()
+    await asyncio.wait_for(proc.wait(), timeout=timeout)
 
 
 class BaseSession(ABC):

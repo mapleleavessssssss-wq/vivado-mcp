@@ -38,6 +38,7 @@ from vivado_mcp.vivado.base_session import (
     BaseSession,
     SessionBusyError,
     SessionState,
+    kill_process_tree,
     vivado_child_env,
 )
 from vivado_mcp.vivado.tcl_utils import (
@@ -959,9 +960,6 @@ class GuiSession(BaseSession):
         stop_session 此后无从清理 —— 必须在抛错前自己收尾。
         attach / 外部命中路径不 spawn(_proc is None),天然跳过。
         """
-        import subprocess
-        import sys
-
         if self._proc is None or self._proc.returncode is not None:
             return
         kill_pid = self._launcher_pid if self._launcher_pid is not None else self._proc.pid
@@ -970,19 +968,7 @@ class GuiSession(BaseSession):
             self.session_id, kill_pid,
         )
         try:
-            if sys.platform == "win32":
-                # /T 递归杀进程树:vivado.bat 的 cmd.exe 外壳下还有 vivado.exe
-                subprocess.run(
-                    ["taskkill", "/F", "/T", "/PID", str(kill_pid)],
-                    capture_output=True,
-                    timeout=10.0,
-                )
-            else:
-                # Unix: 单进程 kill(非 killpg)。vivado 是 shell 包装脚本且
-                # 子进程未被 exec 接管时可能留孤儿 —— 项目主战场是 Windows
-                # 真机,暂不做 start_new_session+killpg 改造(与 stop() 步骤 3 同)
-                self._proc.kill()
-            await asyncio.wait_for(self._proc.wait(), timeout=10.0)
+            await kill_process_tree(self._proc, kill_pid, timeout=10.0)
         except Exception as e:
             logger.warning(
                 "清理 spawn 失败的 Vivado (pid=%s) 异常: %s", kill_pid, e
@@ -1065,6 +1051,10 @@ class GuiSession(BaseSession):
             )
             obj = json.loads(body.decode("utf-8"))
             return _verify_probe_resp(obj, token)
+        except asyncio.CancelledError:
+            # 连接还没交给会话,这里不关就一直占着对方
+            writer.close()
+            raise
         except Exception:
             return False
 
@@ -1509,12 +1499,13 @@ class GuiSession(BaseSession):
         2. 若超时,Windows 用 ``taskkill /F /T`` 递归杀进程树,Unix 用 SIGKILL
         3. 正常停止时清理本实例留下的文件;意外退出时一律不删,它们是诊断证据
         """
-        import subprocess
-        import sys
-
         # 必须在改任何状态之前判定:进 stop 时 Vivado 还活着才算正常停止。
         was_alive = self.is_alive
-        expected_stop = was_alive and (
+        # 启动途中被取消:没有发过 exit,不必等 Vivado 自己退
+        starting = self._state is SessionState.STARTING
+        # 正要改为接管用户的 GUI 时被取消:连着的是对方,自己启动的那个也还没收尾
+        foreign = self._proc is not None and self._connected_to_foreign()
+        expected_stop = was_alive and not foreign and (
             self._proc is None or self._proc.returncode is None
         )
 
@@ -1532,7 +1523,7 @@ class GuiSession(BaseSession):
         # 步骤 1:尝试优雅退出 —— 发 Tcl `exit`,Vivado 自己清 pid/journal
         # attach 模式 OR probe-then-attach 命中外部 GUI 时,都是用户的 Vivado,不主动 exit
         # spawn 后没查到对方身份时也不发:端口上可能是用户的 GUI,步骤 3 会按 pid 结束自己的进程
-        owner_unknown = self._proc is not None and self._vivado_pid is None
+        not_ours = foreign or (self._proc is not None and self._vivado_pid is None)
         inflight = self._inflight_task
         if inflight is None or inflight.done():
             # 没有在途 reader 时才获取 execute 的锁并执行裸协议退出；活跃命令
@@ -1540,7 +1531,7 @@ class GuiSession(BaseSession):
             async with self._lock:
                 if (
                     was_alive
-                    and not owner_unknown
+                    and not not_ours
                     and not self._attach_only
                     and not self._attached_external
                     and self._writer is not None
@@ -1582,23 +1573,11 @@ class GuiSession(BaseSession):
                 )
                 # 先给 Vivado 一点时间自己退(响应 Tcl exit)
                 try:
-                    await asyncio.wait_for(self._proc.wait(), timeout=5.0)
+                    await asyncio.wait_for(self._proc.wait(), timeout=0 if starting else 5.0)
                 except asyncio.TimeoutError:
                     # 没退,强杀
                     try:
-                        if sys.platform == "win32":
-                            # 关键:/T 递归杀进程树,捕获 cmd.exe(vivado.bat)下的 vivado.exe
-                            subprocess.run(
-                                ["taskkill", "/F", "/T", "/PID", str(kill_pid)],
-                                capture_output=True,
-                                timeout=timeout,
-                            )
-                        else:
-                            # Unix: 单进程 kill(非 killpg,旧注释"kill 进程组"
-                            # 与实现不符已订正)。vivado 包装脚本场景可能留孤儿,
-                            # 主战场 Windows,暂不做 killpg 改造
-                            self._proc.kill()
-                        await asyncio.wait_for(self._proc.wait(), timeout=timeout)
+                        await kill_process_tree(self._proc, kill_pid, timeout)
                     except asyncio.TimeoutError:
                         logger.warning(
                             "Vivado 进程 PID=%s 未在 %ss 内退出,可能成为孤儿进程",
