@@ -48,6 +48,7 @@
   `source` 脚本里的 `run` 不附,到 `startup_log` 路径查看。attach 会话附一行 `[DEGRADED]` 说明。
 - **中文路径警告只看 MCP 进程的目录**:现在检查 Vivado 的实际工作目录。
 - **超时后迟到的异常用户看不到**:日志级别从 debug 提到 warning。
+- `safe_tcl` 的 `args`、`set_wave_zoom` 的 `wcfg`、`set_wave_analog` 的 `min` / `max` 改为接受 null：之前 schema 公布 `"default": null`，客户端显式传回 null 却被参数校验拒绝。
 
 ### 文档
 
