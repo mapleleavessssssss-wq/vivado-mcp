@@ -14,11 +14,20 @@ from pathlib import Path
 
 
 def _default_install_globs() -> list[str]:
-    """根据当前平台返回 Vivado 默认安装搜索路径。"""
+    """根据当前平台返回 Vivado 默认安装搜索路径。
+
+    安装目录有两种布局：2024.x 及更早是 ``Vivado/<版本>/bin``，2025.x 起是
+    ``<版本>/Vivado/bin``（默认根目录改为 ``AMDDesignTools``）。旧布局排在前面，
+    两种布局并存时，原来选中的版本不变。
+    """
     if sys.platform == "win32":
         return [
             "D:/Xilinx/Vivado/*/bin/vivado.bat",
             "C:/Xilinx/Vivado/*/bin/vivado.bat",
+            "D:/AMDDesignTools/*/Vivado/bin/vivado.bat",
+            "C:/AMDDesignTools/*/Vivado/bin/vivado.bat",
+            "D:/Xilinx/*/Vivado/bin/vivado.bat",
+            "C:/Xilinx/*/Vivado/bin/vivado.bat",
         ]
     else:
         # Linux / macOS
@@ -27,6 +36,12 @@ def _default_install_globs() -> list[str]:
             "/opt/Xilinx/Vivado/*/bin/vivado",
             "/opt/xilinx/Vivado/*/bin/vivado",
             os.path.expanduser("~/Xilinx/Vivado/*/bin/vivado"),
+            "/tools/AMDDesignTools/*/Vivado/bin/vivado",
+            "/opt/AMDDesignTools/*/Vivado/bin/vivado",
+            os.path.expanduser("~/AMDDesignTools/*/Vivado/bin/vivado"),
+            "/tools/Xilinx/*/Vivado/bin/vivado",
+            "/opt/Xilinx/*/Vivado/bin/vivado",
+            os.path.expanduser("~/Xilinx/*/Vivado/bin/vivado"),
         ]
 
 
@@ -73,13 +88,22 @@ def find_vivado(vivado_path: str | None = None) -> str:
     )
 
 
+def _is_version_dir(name: str) -> bool:
+    """目录名是否像 Vivado 版本号（格式 20xx.x）。"""
+    return name[:2] == "20" and "." in name
+
+
 def get_vivado_version(vivado_path: str) -> str:
-    """从路径中提取 Vivado 版本号（如 '2019.1'）。"""
+    """从路径中提取 Vivado 版本号（如 '2019.1'）。
+
+    同时支持 ``Vivado/<版本>/bin`` 和 2025.x 起的 ``<版本>/Vivado/bin``。
+    """
     parts = Path(vivado_path).parts
     for i, part in enumerate(parts):
-        if part.lower() == "vivado" and i + 1 < len(parts):
-            candidate = parts[i + 1]
-            # 版本号格式: 20xx.x
-            if candidate[:2] == "20" and "." in candidate:
-                return candidate
+        if part.lower() != "vivado":
+            continue
+        if i + 1 < len(parts) and _is_version_dir(parts[i + 1]):
+            return parts[i + 1]
+        if i > 0 and _is_version_dir(parts[i - 1]):
+            return parts[i - 1]
     return "unknown"

@@ -49,6 +49,18 @@ class TestDefaultInstallGlobs:
             assert all(".bat" not in g for g in globs)
 
 
+    @pytest.mark.parametrize("platform", ["win32", "linux"])
+    def test_new_layout_globs_come_after_old_ones(self, platform):
+        """2025.x 起的 <版本>/Vivado 布局也要搜，但不能抢在旧布局前面。"""
+        with patch.object(sys, "platform", platform):
+            globs = _default_install_globs()
+        new = [i for i, g in enumerate(globs) if "/*/Vivado/bin/" in g]
+        old = [i for i, g in enumerate(globs) if "/Vivado/*/bin/" in g]
+        assert any("/AMDDesignTools/*/Vivado/bin/" in g for g in globs)
+        assert len(new) + len(old) == len(globs)
+        assert max(old) < min(new)
+
+
 class TestFindVivado:
     """Vivado 路径查找测试。"""
 
@@ -76,6 +88,35 @@ class TestFindVivado:
                         find_vivado()
 
 
+    @pytest.mark.parametrize(
+        ("installed", "expected"),
+        [
+            (["AMDDesignTools/2025.2/Vivado"], "2025.2"),
+            (["Xilinx/2025.1/Vivado"], "2025.1"),
+            (["AMDDesignTools/2025.1/Vivado", "AMDDesignTools/2025.2/Vivado"], "2025.2"),
+            # 两种布局并存时，升级 vivado-mcp 不能改变原来选中的版本
+            (["Xilinx/Vivado/2019.1", "AMDDesignTools/2025.2/Vivado"], "2019.1"),
+        ],
+    )
+    def test_default_install_dirs(self, tmp_path, monkeypatch, installed, expected):
+        """在真实目录树上跑默认搜索，两种安装布局都能找到并识别版本。"""
+        for relative in installed:
+            exe = tmp_path / relative / "bin" / "vivado"
+            exe.parent.mkdir(parents=True)
+            exe.write_text("fake")
+        monkeypatch.setattr(sys, "platform", "linux")
+        globs = [
+            str(tmp_path) + g.removeprefix("/opt")
+            for g in _default_install_globs()
+            if g.startswith("/opt/")
+        ]
+        monkeypatch.setattr("vivado_mcp.config._default_install_globs", lambda: globs)
+        monkeypatch.setattr("vivado_mcp.config.shutil.which", lambda name: None)
+        monkeypatch.delenv("VIVADO_PATH", raising=False)
+
+        assert get_vivado_version(find_vivado()) == expected
+
+
 class TestGetVivadoVersion:
     """版本号提取测试。"""
 
@@ -84,6 +125,16 @@ class TestGetVivadoVersion:
 
     def test_linux_path(self):
         assert get_vivado_version("/opt/Xilinx/Vivado/2024.1/bin/vivado") == "2024.1"
+
+    @pytest.mark.parametrize(
+        "path",
+        [
+            "C:/AMDDesignTools/2025.2/Vivado/bin/vivado.bat",
+            "/tools/Xilinx/2025.2/Vivado/bin/vivado",
+        ],
+    )
+    def test_new_layout(self, path):
+        assert get_vivado_version(path) == "2025.2"
 
     def test_unknown_format(self):
         assert get_vivado_version("/usr/local/bin/vivado") == "unknown"
