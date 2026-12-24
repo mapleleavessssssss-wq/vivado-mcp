@@ -88,6 +88,11 @@ def main() -> None:
     p_doctor.add_argument("--port", type=int, default=9999, help="检查的 TCP 端口（默认 9999）。")
     p_doctor.add_argument("--json", action="store_true", help="输出稳定 JSON 结构。")
     p_doctor.add_argument(
+        "--report",
+        action="store_true",
+        help="输出可贴到 GitHub issue 的 Markdown 环境报告（已隐去用户名和主机名）。",
+    )
+    p_doctor.add_argument(
         "--fix",
         action="store_true",
         help="仅修复安全项：复用 install，并备份后原子写入缺失的客户端配置。",
@@ -138,6 +143,8 @@ def main() -> None:
     if args.cmd == "doctor":
         from vivado_mcp.doctor import format_report, run_doctor
 
+        if args.report and (args.fix or args.json):
+            p_doctor.error("--report 只读且只输出 Markdown，不能和 --fix 或 --json 一起用")
         try:
             report = run_doctor(
                 vivado_path=args.vivado_path,
@@ -148,6 +155,15 @@ def main() -> None:
         except ValueError as e:
             print(f"[ERROR] {e}", file=sys.stderr)
             sys.exit(2)
+        if args.report:
+            from vivado_mcp.issue_report import build_issue_report
+
+            # 日志尾部可能含当前代码页写不出的字符，重定向到文件时不能因此中断。
+            if hasattr(sys.stdout, "reconfigure"):
+                sys.stdout.reconfigure(errors="replace")
+            print(build_issue_report(report))
+            print("提示: 日志里可能还有工程路径或 IP 名称，发出去之前请看一眼。", file=sys.stderr)
+            return  # 生成成功就是 0；环境有没有问题写在报告里
         print(format_report(report, as_json=args.json))
         if report.exit_code:
             sys.exit(report.exit_code)

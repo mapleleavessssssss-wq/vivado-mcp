@@ -90,14 +90,19 @@ def _safe_session_id(session_id: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_-]", "_", session_id)[:64] or "session"
 
 
-def _new_startup_log_path(session_id: str) -> Path:
-    """生成独立诊断目录中的唯一日志路径；目录由启动方创建。"""
-    root = Path(
+def startup_log_dir() -> Path:
+    """GUI 启动日志目录；``VIVADO_MCP_LOG_DIR`` 优先于系统临时目录。"""
+    return Path(
         os.environ.get(
             "VIVADO_MCP_LOG_DIR",
             str(Path(tempfile.gettempdir()) / "vivado-mcp" / "logs"),
         )
     ).expanduser().resolve()
+
+
+def _new_startup_log_path(session_id: str) -> Path:
+    """生成独立诊断目录中的唯一日志路径；目录由启动方创建。"""
+    root = startup_log_dir()
     safe_id = _safe_session_id(session_id)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return root / f"vivado_{safe_id}_{stamp}_{uuid.uuid4().hex}.log"

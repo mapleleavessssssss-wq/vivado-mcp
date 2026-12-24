@@ -9,6 +9,14 @@ body:
         感谢反馈!请尽量补全下方信息,**带 Vivado 实机日志的 issue 修复速度通常 >5 倍**。
         如果你在用 Code Agent (Claude Code / Cursor / Cline 等),可以直接把这个模板贴给它,让它帮你填。
 
+  - type: textarea
+    id: doctor_report
+    attributes:
+      label: 环境报告
+      description: |
+        在终端运行 `vivado-mcp doctor --report`(0.3.29 起),把输出整段贴进来。
+        用户名、主机名和授权服务器地址已自动隐去;日志里可能还有工程路径,贴之前看一眼。
+
   - type: input
     id: version
     attributes:
@@ -45,8 +53,9 @@ body:
       label: Session 模式
       description: 你是怎么启动 Vivado 的?
       options:
-        - subprocess(无头,默认)
-        - GUI attach(图形界面)
+        - gui(默认,由 MCP 启动 Vivado 界面)
+        - tcl(无界面)
+        - attach(连接手动打开的 Vivado)
         - 不确定 / 都试过
     validations:
       required: true
