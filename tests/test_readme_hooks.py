@@ -1,13 +1,13 @@
-"""README hook 配置示例的可执行性测试。
+"""文档里 hook 配置示例的可执行性测试。
 
 背景(2026-06 审计 docs 分区):
   - P1: bitstream-guard 旧示例无条件 exit(2),会永久阻断 generate_bitstream
-    (README 自己的烧板示例流程都跑不通)→ 改为输出 permissionDecision "ask"
+    (文档自己的烧板示例流程都跑不通)→ 改为输出 permissionDecision "ask"
     的 JSON,由用户确认放行。
   - P2: 5 条 hook 的多行 python -c 在 Windows cmd 下 SyntaxError 静默失效
     (非 2 的非零退出码 = 非阻断错误,hook 等于没装)→ 全部改为单行分号串联。
 
-本文件直接从 README.md 提取 settings.json 片段,锁住三件事:
+本文件直接从 docs/CLAUDE_CODE_HOOKS.md 提取 settings.json 片段,锁住三件事:
   1. 片段是合法 JSON;
   2. 每条 hook command 是单行(跨 cmd/bash 安全的前提);
   3. 每条命令喂 stdin JSON 实跑(shell=True,Windows 下即 cmd 语境),
@@ -24,16 +24,16 @@ from pathlib import Path
 
 import pytest
 
-README = Path(__file__).resolve().parent.parent / "README.md"
+HOOKS_DOC = Path(__file__).resolve().parent.parent / "docs" / "CLAUDE_CODE_HOOKS.md"
 
 
 def _extract_settings_snippet() -> dict:
-    """从 README 的「可复制的 settings.json 片段」提取并解析 JSON。"""
-    text = README.read_text(encoding="utf-8")
+    """从 hook 文档的「可复制的 settings.json 片段」提取并解析 JSON。"""
+    text = HOOKS_DOC.read_text(encoding="utf-8")
     m = re.search(
         r"可复制的 settings\.json 片段.*?```json\n(.*?)\n```", text, re.DOTALL
     )
-    assert m, "README 中找不到 settings.json 片段代码块"
+    assert m, "docs/CLAUDE_CODE_HOOKS.md 中找不到 settings.json 片段代码块"
     return json.loads(m.group(1))  # 不合法 JSON 直接抛错让测试红
 
 
