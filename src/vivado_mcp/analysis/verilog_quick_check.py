@@ -3,8 +3,8 @@
 保存 .v/.sv 时立即跑,捕到最常见的低级错误——不等综合 30 秒。
 覆盖不了语义,只覆盖"打眼就能看出"的毛病:
 - 模块名和文件名不一致(项目约定)
-- 没有 `endmodule`
-- 圆/方/花括号数量不匹配(简单计数,不处理字符串里的括号——误报率低,能救命)
+- 没有 `endmodule`(package / interface / class 等文件检查各自的 end 关键字)
+- 圆/方/花括号数量不匹配(简单计数,已去掉注释和字符串)
 - 完全空文件
 
 如果用户机器装了 `iverilog`,可以在外层 hook 里额外调用它做真语法检查。
@@ -16,10 +16,19 @@ import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-# 注释剥离(粗略,保留语义不关键):// 行注释 / /* 块注释 */
-_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
-_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
-_MODULE_NAME_RE = re.compile(r"\bmodule\s+(\w+)", re.MULTILINE)
+# 字符串 / 行注释 / 块注释必须在同一趟从左到右扫描:分两趟删除时,
+# 行注释里的 "rtl/*.v" 会被当成块注释开头,字符串里的 "http://" 会被当成行注释。
+# 没有闭合的块注释一直吃到文件末尾,与编译器一致
+_STRING_OR_COMMENT_RE = re.compile(
+    r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?(?:\*/|\Z)', re.DOTALL
+)
+_MODULE_NAME_RE = re.compile(r"\b(?:macro)?module\s+(?:(?:automatic|static)\s+)?(\w+)")
+# module 以外可以单独成文件的顶层声明(IEEE 1800-2017 3.2、3.12.1)
+_OTHER_UNIT_RE = re.compile(
+    r"\b(package|interface|program|primitive|class|config|checker)\s+\w"
+)
+# 编译指令整行(含反斜杠续行的 `define)
+_DIRECTIVE_RE = re.compile(r"^[ \t]*`(?:[^\n]*\\\r?\n)*[^\n]*$", re.MULTILINE)
 
 
 @dataclass(frozen=True)
@@ -55,13 +64,10 @@ class VerilogCheckReport:
 
 
 def _strip_comments(text: str) -> str:
-    """去掉 // 和 /* */ 注释,避免括号计数被字符串/注释干扰。
-
-    粗处理:不严格处理字符串字面量里的括号(罕见于 Verilog),换来实现简单。
-    """
-    text = _BLOCK_COMMENT_RE.sub("", text)
-    text = _LINE_COMMENT_RE.sub("", text)
-    return text
+    """去掉注释和字符串内容,避免关键字查找与括号计数被它们干扰。"""
+    return _STRING_OR_COMMENT_RE.sub(
+        lambda m: '""' if m.group().startswith('"') else " ", text
+    )
 
 
 def quick_check_verilog(path: str | Path) -> VerilogCheckReport:
@@ -103,24 +109,30 @@ def quick_check_verilog(path: str | Path) -> VerilogCheckReport:
 
     stripped = _strip_comments(raw)
 
-    # 规则 1:endmodule 必须存在
-    if "endmodule" not in stripped:
+    modules = _MODULE_NAME_RE.findall(stripped)
+    other_unit = None if modules else _OTHER_UNIT_RE.search(stripped)
+    # 只有 `define / `include 等编译指令的公共头文件,没有 module 是正常的
+    directives_only = "`" in stripped and not _DIRECTIVE_RE.sub("", stripped).strip()
+
+    # 规则 1:end 关键字必须存在
+    end_keyword = f"end{other_unit.group(1)}" if other_unit else "endmodule"
+    if not directives_only and not re.search(rf"\b{end_keyword}\b", stripped):
         report.issues.append(VerilogIssue(
             severity="error",
             rule="MISSING_ENDMODULE",
-            message="未找到 endmodule 关键字,模块未闭合",
+            message=f"未找到 {end_keyword} 关键字,模块未闭合",
             file=str(path_obj),
         ))
 
     # 规则 2:module 名必须和文件名一致(第一个顶层 module)
-    modules = _MODULE_NAME_RE.findall(stripped)
     if not modules:
-        report.issues.append(VerilogIssue(
-            severity="error",
-            rule="NO_MODULE",
-            message="未找到 module 声明",
-            file=str(path_obj),
-        ))
+        if other_unit is None and not directives_only:
+            report.issues.append(VerilogIssue(
+                severity="error",
+                rule="NO_MODULE",
+                message="未找到 module 声明",
+                file=str(path_obj),
+            ))
     else:
         expected = path_obj.stem  # 去掉后缀的纯文件名
         # 约定:文件里至少有一个 module 名和文件名匹配(通常是主 module)
@@ -135,7 +147,7 @@ def quick_check_verilog(path: str | Path) -> VerilogCheckReport:
                 file=str(path_obj),
             ))
 
-    # 规则 3:括号计数(去掉注释后)
+    # 规则 3:括号计数(去掉注释和字符串后)
     paren_balance = stripped.count("(") - stripped.count(")")
     brace_balance = stripped.count("{") - stripped.count("}")
     bracket_balance = stripped.count("[") - stripped.count("]")

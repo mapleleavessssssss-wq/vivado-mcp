@@ -50,7 +50,7 @@
 | `get_critical_warnings` | 提取错误和严重警告，按编号归类，其中 18 种附有修复建议。加上 `compare_with_last=True` 可以看出哪些已经消除、哪些是新出现的。也能分析仿真日志（`run_name="sim_1"` 这类名称） |
 | `check_bitstream_readiness` | 检查布线、时序和严重警告，给出 `READY`、`WARN` 或 `BLOCK` |
 | `verify_io_placement_tool` | 对比 XDC 约束与实际的引脚分配。GT 引脚不一致时标为 `CRITICAL`。`-dict` 和传统写法都支持 |
-| `xdc_lint` | 检查 XDC：引脚冲突、缺少电平标准、端口重复约束、时钟缺少周期，以及多个文件之间的冲突。不需要 Vivado |
+| `xdc_lint` | 检查 XDC：引脚冲突、缺少电平标准、端口重复约束、时钟缺少周期、行尾注释缺分号，以及多个文件之间的冲突。不需要 Vivado |
 | `xdc_auto_fix` | 补上缺失的电平标准和时钟周期。默认只预览，加上 `dry_run=False` 才会写入。补时钟周期需要指定板卡，支持 basys3、nexys-a7、arty-a7、zybo 和 kc705。引脚冲突需要你自己处理 |
 | `verilog_compile_check` | 用 iverilog 或 verilator 检查语法和端口连接，通常比完整综合快得多。没有安装这些工具时会给出安装方法 |
 

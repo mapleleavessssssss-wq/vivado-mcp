@@ -50,7 +50,7 @@ Power, DRC, clock and methodology reports have no dedicated tool. Use `run_tcl("
 | `get_critical_warnings` | Extracts errors and critical warnings and groups them by ID. Fixes are included for 18 IDs. With `compare_with_last=True` it shows which ones are gone and which are new. It can also analyze simulation logs (run names such as `run_name="sim_1"`) |
 | `check_bitstream_readiness` | Checks routing, timing and critical warnings, and returns `READY`, `WARN` or `BLOCK` |
 | `verify_io_placement_tool` | Compares the XDC constraints with the actual pin assignment. Mismatched GT pins are marked `CRITICAL`. Supports both `-dict` and the traditional syntax |
-| `xdc_lint` | Checks XDC files for pin conflicts, missing I/O standards, ports constrained twice, clocks without a period, and conflicts between files. Vivado is not needed |
+| `xdc_lint` | Checks XDC files for pin conflicts, missing I/O standards, ports constrained twice, clocks without a period, trailing comments without a semicolon, and conflicts between files. Vivado is not needed |
 | `xdc_auto_fix` | Fills in missing I/O standards and clock periods. It only shows a preview unless you pass `dry_run=False`. Clock periods can only be filled in for a named board: basys3, nexys-a7, arty-a7, zybo or kc705. Pin conflicts are left for you to resolve |
 | `verilog_compile_check` | Checks syntax and port connections with iverilog or verilator, usually much faster than a full synthesis. If neither is installed, it tells you how to install them |
 

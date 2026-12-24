@@ -285,3 +285,30 @@ class TestStripCommentEscape:
         """\\# 是转义的字面 #,不应被当注释起点截断。"""
         line = "foo \\# bar"
         assert _strip_comment(line) == "foo \\# bar"
+
+
+# -- 总线位的几种合法写法 ------------------------------------------------------ #
+
+@pytest.mark.parametrize("token,expected", [
+    ("{led[0]}", "led[0]"),
+    ("led[0]", "led[0]"),
+    (r"led\[0\]", "led[0]"),
+    (r"{led\[0\]}", "led[0]"),
+    ('"led[0]"', "led[0]"),
+    (r'"led\[0\]"', "led[0]"),
+    ("mem[1][3]", "mem[1][3]"),
+    ("led[*]", "led[*]"),
+    ('"clk"', "clk"),
+    ("clk", "clk"),
+])
+def test_port_name_forms(tmp_path, token, expected):
+    """不加花括号、反斜杠转义、双引号三种写法都要得到完整端口名。"""
+    xdc = tmp_path / "p.xdc"
+    xdc.write_text(
+        f"set_property PACKAGE_PIN U16 [get_ports {token}]\n"
+        f"set_property -dict {{PACKAGE_PIN U17 IOSTANDARD LVCMOS33}} [ get_ports {token} ]\n",
+        encoding="utf-8",
+    )
+    assert [(c.port, c.pin) for c in parse_xdc_file(xdc)] == [
+        (expected, "U16"), (expected, "U17"),
+    ]

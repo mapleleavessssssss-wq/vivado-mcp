@@ -4,11 +4,13 @@
 NSTD-1/UCIO-1 之类的问题。检查维度:
 
 1. PACKAGE_PIN 冲突:同一物理引脚被多个 port 引用
-2. 漏 IOSTANDARD:有 PACKAGE_PIN 但没配 IOSTANDARD(触发 NSTD-1)
+2. 漏 IOSTANDARD:有 PACKAGE_PIN 但没配 IOSTANDARD(触发 NSTD-1);
+   存在无法静态展开的 IOSTANDARD 语句时只提示"无法确认"
 3. 重复约束:同一 port 被多次赋同属性(后者覆盖前者)
 4. create_clock 缺少 -period
 5. set_property 语法明显错误(空引脚名等)
 6. 编码降级提示:文件既非 UTF-8 也非 GBK 时按替换符降级解码,检查结果可能不完整
+7. 行尾注释前缺分号:Tcl 会把 # 当成命令参数,这条约束可能不会生效
 
 所有检查基于原始 XDC 文件文本,不依赖 Vivado Tcl 解析器。
 """
@@ -21,6 +23,7 @@ from pathlib import Path
 
 from vivado_mcp.analysis.xdc_parser import (
     _DICT_RE,
+    _PORT_WORD,
     _TRADITIONAL_RE,
     _clean_port,
     _fold_continuations,
@@ -66,11 +69,17 @@ class LintReport:
 
 # -dict 内部 IOSTANDARD 值
 _DICT_IOSTD_RE = re.compile(r"IOSTANDARD\s+(\S+)", re.IGNORECASE)
-# 传统语法的 IOSTANDARD 设置
+# 传统语法的 IOSTANDARD 设置,端口可以是单个名字、{a b c} 或 [list a b c]
 _TRAD_IOSTD_RE = re.compile(
-    r"set_property\s+IOSTANDARD\s+(\S+)\s+\[\s*get_ports\s+(\{[^}]+\}|\S+?)\s*\]",
+    r"set_property\s+IOSTANDARD\s+(\S+)\s+\[\s*get_ports\s+(?:-(?:quiet|verbose)\s+)*"
+    rf"(?:\[\s*list\s+(?P<list>(?:{_PORT_WORD}\s+)*{_PORT_WORD})\s*\]|(?P<port>{_PORT_WORD}))"
+    r"\s*\]",
     re.IGNORECASE,
 )
+_PORT_WORD_RE = re.compile(_PORT_WORD)
+# 任何"给 IOSTANDARD 赋值"的文本。比上面两种已识别写法多出来的部分无法静态展开:
+# [all_inputs]、-filter、-of_objects、Tcl 变量、跨行花括号等
+_IOSTD_ASSIGN_RE = re.compile(r"\bIOSTANDARD\s+[\"{$A-Za-z]", re.IGNORECASE)
 # create_clock 检测(含 -period 则合法)
 _CREATE_CLOCK_RE = re.compile(r"create_clock\b(.*)", re.IGNORECASE)
 
@@ -93,29 +102,49 @@ def _glob_match(pattern: str, name: str) -> bool:
     return re.fullmatch(regex, name) is not None
 
 
+def _comment_without_semicolon(text: str) -> list[tuple[int, str]]:
+    """找出行尾 # 前没有用分号结束命令的行,返回 [(行号, 逻辑行)]。
+
+    UG894:行尾注释要先写分号再写 #。缺分号时 # 及其后的文字都会作为参数传给命令。
+    """
+    found: list[tuple[int, str]] = []
+    for lineno, raw_line in _fold_continuations(text):
+        command = _strip_comment(raw_line)
+        if command == raw_line or not command.strip("\ufeff \t"):
+            continue
+        if command[-1] in " \t" and not command.rstrip().endswith(";"):
+            found.append((lineno, raw_line.strip()))
+    return found
+
+
 def _parse_constraints_with_iostd(path: Path) -> tuple[
     list[tuple[int, str, str, str | None]],   # (line, port, pin, iostandard|None)  -dict 和传统
     list[tuple[int, str, str]],                # (line, port, iostandard) 独立 IOSTANDARD 语句
     list[tuple[int, str]],                     # (line, raw) create_clock 行
+    list[int],                                 # 设置了 IOSTANDARD 但目标端口无法静态展开的行
     str | None,                                # 探测到的编码,None = 降级解码(替换符)
 ]:
-    """扫描 XDC 文件,返回三类结构化结果 + 编码探测结果。
+    """扫描 XDC 文件,返回四类结构化结果 + 编码探测结果。
 
     - 每个 PACKAGE_PIN 约束(含 -dict 内联的 IOSTANDARD)
     - 独立的 set_property IOSTANDARD 语句
     - create_clock 语句
+    - 无法静态展开目标端口的 IOSTANDARD 语句行号
     - 编码名(None 表示走了替换符降级解码,文本可能不完整)
     """
     text, encoding = _read_xdc_text(path)
     pin_constraints: list[tuple[int, str, str, str | None]] = []
     iostd_constraints: list[tuple[int, str, str]] = []
     create_clock_lines: list[tuple[int, str]] = []
+    unresolved_iostd: list[int] = []
 
     # 先折叠反斜杠续行,否则续行 create_clock / 跨行 -dict 全部不可见
     for lineno, raw_line in _fold_continuations(text):
         line = _strip_comment(raw_line)
         if not line.strip():
             continue
+        iostd_seen = 0
+        iostd_before = len(iostd_constraints)
 
         # -dict 语法
         for m in _DICT_RE.finditer(line):
@@ -125,6 +154,7 @@ def _parse_constraints_with_iostd(path: Path) -> tuple[
             iostd_match = _DICT_IOSTD_RE.search(inner)
             pin = pin_match.group(1) if pin_match else ""
             iostd = iostd_match.group(1) if iostd_match else None
+            iostd_seen += 1 if iostd else 0
             if pin:
                 pin_constraints.append((lineno, port, pin, iostd))
                 # -dict 内联的 IOSTANDARD 也要入账:Vivado 属性按 port 累积,
@@ -146,23 +176,32 @@ def _parse_constraints_with_iostd(path: Path) -> tuple[
             port = _clean_port(m.group(2))
             pin_constraints.append((lineno, port, m.group(1), None))
 
-        # 独立 IOSTANDARD(多端口列表 {a b c} 拆成单端口)
+        # 独立 IOSTANDARD(多端口列表 {a b c} 和 [list a b c] 拆成单端口)
         for m in _TRAD_IOSTD_RE.finditer(line):
-            port = _clean_port(m.group(2))
-            for p in _split_ports(port):
-                iostd_constraints.append((lineno, p, m.group(1)))
+            iostd_seen += 1
+            words = _PORT_WORD_RE.findall(m["list"]) if m["list"] else [m["port"]]
+            for word in words:
+                for p in _split_ports(_clean_port(word)):
+                    iostd_constraints.append((lineno, p, m.group(1)))
+
+        # 有赋值但没识别出端口,或端口来自 Tcl 变量:目标未知
+        if len(_IOSTD_ASSIGN_RE.findall(line)) > iostd_seen or any(
+            "$" in port for (_, port, _) in iostd_constraints[iostd_before:]
+        ):
+            unresolved_iostd.append(lineno)
 
         # create_clock
         m_clk = _CREATE_CLOCK_RE.search(line)
         if m_clk:
             create_clock_lines.append((lineno, line.strip()))
 
-    return pin_constraints, iostd_constraints, create_clock_lines, encoding
+    return pin_constraints, iostd_constraints, create_clock_lines, unresolved_iostd, encoding
 
 
 def lint_xdc_file(
     path: str | Path,
     known_iostd_ports: set[str] | None = None,
+    known_unresolved: list[str] | None = None,
 ) -> list[LintIssue]:
     """对单个 XDC 文件做静态检查,返回问题列表。
 
@@ -171,6 +210,8 @@ def lint_xdc_file(
         known_iostd_ports: 其它 XDC 文件里已配置 IOSTANDARD 的端口集合
             (可含通配符模式),供 lint_xdc_files 跨文件聚合后传入;
             单文件直接调用时留空即可。
+        known_unresolved: 所有 XDC 里目标端口无法静态展开的 IOSTANDARD 语句位置
+            ("文件名:行号"),同样由 lint_xdc_files 传入;留空时只看本文件。
     """
     path_obj = Path(path)
     if not path_obj.exists():
@@ -185,7 +226,11 @@ def lint_xdc_file(
     issues: list[LintIssue] = []
     source_file = str(path_obj)
 
-    pin_cs, iostd_cs, create_clock_lines, encoding = _parse_constraints_with_iostd(path_obj)
+    pin_cs, iostd_cs, create_clock_lines, unresolved, encoding = (
+        _parse_constraints_with_iostd(path_obj)
+    )
+    if known_unresolved is None:
+        known_unresolved = [f"{path_obj.name}:{lineno}" for lineno in unresolved]
 
     # 规则 0: 编码降级要在用户可见报告里露出(不只进日志)——
     # 替换符可能已破坏部分约束文本,下游检查结果可能不完整,fixer 也会拒写该文件
@@ -199,6 +244,19 @@ def lint_xdc_file(
             ),
             file=source_file,
             line=0,
+        ))
+
+    # 规则 5: 行尾注释前缺分号。其余规则仍按"用户想写的约束"继续检查
+    for (lineno, raw) in _comment_without_semicolon(_read_xdc_text(path_obj)[0]):
+        issues.append(LintIssue(
+            severity="error",
+            rule="COMMENT_NO_SEMICOLON",
+            message=(
+                f"行尾注释前缺少分号: {raw} —— Tcl 会把 # 当成命令参数,"
+                "这条约束可能不会生效;请改成 `命令; # 注释`"
+            ),
+            file=source_file,
+            line=lineno,
         ))
 
     # 规则 1: PACKAGE_PIN 冲突(同一 pin 被不同 port 占用)
@@ -225,11 +283,29 @@ def lint_xdc_file(
     if known_iostd_ports:
         iostd_ports |= known_iostd_ports
     iostd_patterns = [p for p in iostd_ports if "*" in p or "?" in p]
-    for (lineno, port, pin, iostd) in pin_cs:
-        if iostd is not None or port in iostd_ports:
-            continue
-        if any(_glob_match(pat, port) for pat in iostd_patterns):
-            continue
+    missing = [
+        (lineno, port, pin) for (lineno, port, pin, iostd) in pin_cs
+        if iostd is None and port not in iostd_ports
+        and not any(_glob_match(pat, port) for pat in iostd_patterns)
+    ]
+    if missing and known_unresolved:
+        # 有语句可能已经设置了这些端口。断言漏配会让 fixer 写入默认电平,
+        # 覆盖真实值(如 1.8V Bank 被改成 LVCMOS33),所以只提示"无法确认"
+        ports = list(dict.fromkeys(port for (_, port, _) in missing))
+        shown = ", ".join(ports[:8]) + (f" 等 {len(ports)} 个" if len(ports) > 8 else "")
+        issues.append(LintIssue(
+            severity="info",
+            rule="IOSTANDARD_UNRESOLVED",
+            message=(
+                f"无法确认端口 {shown} 是否已设置 IOSTANDARD: "
+                f"{', '.join(known_unresolved[:8])} 的写法无法静态展开目标端口,"
+                "请打开设计后用 report_io 核对"
+            ),
+            file=source_file,
+            line=missing[0][0],
+        ))
+        missing = []
+    for (lineno, port, pin) in missing:
         issues.append(LintIssue(
             severity="warning",
             rule="MISSING_IOSTANDARD",
@@ -285,23 +361,29 @@ def lint_xdc_files(paths: list[str | Path]) -> LintReport:
     # "公共 XDC 放通配 IOSTANDARD + 引脚 XDC 放 PACKAGE_PIN" 是真实组织方式,
     # 逐文件检查会误报 MISSING_IOSTANDARD,fixer 进而写入覆盖真实值的约束
     global_iostd_ports: set[str] = set()
+    global_unresolved: list[str] = []
     for p in paths:
         path_obj = Path(p)
         if path_obj.exists():
-            pin_cs, iostd_cs, _, _ = _parse_constraints_with_iostd(path_obj)
+            pin_cs, iostd_cs, _, unresolved, _ = _parse_constraints_with_iostd(path_obj)
             global_iostd_ports.update(port for (_, port, _) in iostd_cs)
+            global_unresolved.extend(f"{path_obj.name}:{lineno}" for lineno in unresolved)
             # 收集 pin 供跨文件冲突检查
             for (lineno, port, pin, _iostd) in pin_cs:
                 all_pin_map.setdefault(pin.upper(), []).append(
                     (str(path_obj), lineno, port)
                 )
 
-    # 第二遍:逐文件 lint,规则 2 带上全局 IOSTANDARD 端口集合
+    # 第二遍:逐文件 lint,规则 2 带上全局 IOSTANDARD 信息
     for p in paths:
         path_obj = Path(p)
         report.files_checked.append(str(path_obj))
         report.issues.extend(
-            lint_xdc_file(path_obj, known_iostd_ports=global_iostd_ports)
+            lint_xdc_file(
+                path_obj,
+                known_iostd_ports=global_iostd_ports,
+                known_unresolved=global_unresolved,
+            )
         )
 
     # 跨文件的 PIN_CONFLICT(同一 pin 在不同文件里指向不同 port)
@@ -339,8 +421,10 @@ def format_lint_report(report: LintReport) -> str:
     header = "=== XDC 静态检查: "
     if n_err > 0:
         header += f"FAIL ({n_err} errors, {n_warn} warnings) ==="
-    else:
+    elif n_warn > 0:
         header += f"WARN ({n_warn} warnings) ==="
+    else:
+        header += f"无错误,有 {len(report.issues)} 条提示 ==="
     lines.append(header)
     lines.append(f"扫描文件: {len(report.files_checked)}")
     lines.append("")

@@ -51,10 +51,16 @@ _XDC_PIN_RE = re.compile(
     r"(.+)$"
 )
 
-# get_ports 后可能是 {含方括号的名字} 或裸字——两种都要支持
-# 比如 [get_ports clk] 或 [get_ports {led[0]}] 或 [ get_ports { led[4] } ]
-# 用非捕获组匹配后由 _clean_port 剥掉花括号
-_GET_PORTS_TOKEN = r"(\{[^}]+\}|[^\s\]]+)"
+# get_ports 后可能是 {花括号}、"双引号" 或裸字,裸字里的总线位可以带转义:
+# [get_ports clk]、[get_ports {led[0]}]、[get_ports led[0]]、[get_ports led\[0\]]
+# 裸字必须把 [0] 当成名字的一部分,否则端口名会在第一个 ] 处被截断成 led[0
+# 匹配后由 _clean_port 剥掉外层符号和转义
+_PORT_WORD = (
+    r"(?:\{[^}]+\}"
+    r'|"[^"]+"'
+    r"|(?:\\.|\$\{[^}]*\}|\[[^\s\[\]]*\]|[^\s\[\]\\{}\"])+)"
+)
+_GET_PORTS_TOKEN = "(" + _PORT_WORD + ")"
 
 # 新：传统语法 set_property PACKAGE_PIN <pin> [get_ports <port>]
 _TRADITIONAL_RE = re.compile(
@@ -99,6 +105,17 @@ def _read_xdc_text(path: str | Path) -> tuple[str, str | None]:
         return data.decode("utf-8", errors="replace"), None
 
 
+def _split_physical_lines(text: str) -> list[tuple[str, str]]:
+    """按 Tcl 的换行规则拆行,返回 [(行内容, 原始行尾)],行尾可能是空串。
+
+    不能用 str.splitlines():它还会在换页符、NEL、U+2028 等字符处拆行,而 Tcl 不会。
+    拆开后行号对不上,写回时注释的后半段还会变成生效的命令。
+    """
+    lines = re.findall(r"([^\r\n]*)(\r\n|\r|\n|\Z)", text)
+    # 正则在文本末尾还会多匹配一个空行
+    return [(body, eol) for body, eol in lines if body or eol]
+
+
 def _ends_with_continuation(line: str) -> bool:
     """判断物理行是否以 Tcl 续行反斜杠结尾(奇数个尾随反斜杠 = 续行)。
 
@@ -116,7 +133,7 @@ def _fold_continuations(text: str) -> list[tuple[int, str]]:
     是合法写法。逐物理行的正则扫描会看不见续行内容,这里先折叠。
     行号取续行链的首个物理行,供 lint 报告与 fixer 定位。
     """
-    physical = text.splitlines()
+    physical = [body for body, _ in _split_physical_lines(text)]
     logical: list[tuple[int, str]] = []
     i = 0
     while i < len(physical):
@@ -131,17 +148,19 @@ def _fold_continuations(text: str) -> list[tuple[int, str]]:
 
 
 def _clean_port(port_raw: str) -> str:
-    """清理端口名：去除外围的花括号和空白。
+    """清理端口名：去除外围的花括号、双引号、空白和方括号转义。
 
     XDC 写法示例:
       [get_ports clk]              → port_raw = "clk"
       [get_ports {led[0]}]         → port_raw = "{led[0]}" → "led[0]"
       [get_ports { led[0] }]       → port_raw = "{ led[0] }" → "led[0]"
+      [get_ports "led[0]"]         → port_raw = '"led[0]"' → "led[0]"
+      [get_ports led\\[0\\]]       → port_raw = "led\\[0\\]" → "led[0]"
     """
     port = port_raw.strip()
-    if port.startswith("{") and port.endswith("}"):
+    if len(port) > 1 and (port[0], port[-1]) in {("{", "}"), ('"', '"')}:
         port = port[1:-1].strip()
-    return port
+    return re.sub(r"\\([\[\]])", r"\1", port)
 
 
 def parse_xdc_file(path: str | Path) -> list[XdcConstraint]:

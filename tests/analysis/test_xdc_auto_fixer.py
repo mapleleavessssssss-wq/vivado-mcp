@@ -5,7 +5,10 @@ dry_run vs apply / 多文件。
 """
 
 import logging
+import re
 from pathlib import Path
+
+import pytest
 
 from vivado_mcp.analysis.xdc_auto_fixer import (
     apply_fixes,
@@ -399,3 +402,190 @@ def test_format_applied_lists_files(tmp_path):
     text = format_fix_report(applied)
     assert "APPLIED" in text
     assert "x.xdc" in text
+
+
+# -- 行尾注释必须先用分号结束命令(UG894) --------------------------------------- #
+
+def _tcl_commands(text: str) -> list[list[str]]:
+    """用真实 Tcl 解释器执行 XDC,返回每条约束命令收到的参数个数和命令名。"""
+    tkinter = pytest.importorskip("tkinter")
+    interp = tkinter.Tcl()
+    calls: list[list[str]] = []
+
+    def _record(name):
+        def _call(*args):
+            calls.append([name, *args])
+            return ""
+        return _call
+
+    for name in ("set_property", "create_clock"):
+        interp.createcommand(name, _record(name))
+    interp.createcommand("get_ports", lambda *args: " ".join(args))
+    interp.eval(text)
+    return calls
+
+
+def test_inserted_iostd_is_valid_tcl(tmp_path):
+    """Tcl 只在命令开头识别 #;没有分号时注释会变成 set_property 的多余参数。"""
+    xdc = _write(tmp_path, "x.xdc", "set_property PACKAGE_PIN U16 [get_ports {led[0]}]\n")
+    apply_fixes(plan_fixes([xdc], board="basys3"))
+    text = xdc.read_text(encoding="utf-8")
+    assert "auto-fixed" in text
+    assert re.search(r"\];\s*# auto-fixed", text)
+    assert _tcl_commands(text)[1] == ["set_property", "IOSTANDARD", "LVCMOS33", "led[0]"]
+
+
+@pytest.mark.parametrize("line", [
+    "create_clock -name sys_clk [get_ports clk]",
+    "create_clock -name sys_clk [get_ports clk];",
+    "create_clock -name sys_clk [get_ports clk]; # 系统时钟",
+])
+def test_fixed_create_clock_is_valid_tcl(tmp_path, line):
+    xdc = _write(tmp_path, "clk.xdc", line + "\n")
+    apply_fixes(plan_fixes([xdc], board="basys3"))
+    text = xdc.read_text(encoding="utf-8")
+    assert re.search(r";\s*#.*auto-fixed", text)
+    assert ";;" not in text.replace(" ", "")
+    assert _tcl_commands(text) == [
+        ["create_clock", "-period", "10.0", "-name", "sys_clk", "clk"],
+    ]
+
+
+def test_fix_leaves_no_new_lint_issue(tmp_path):
+    """修复后的文件重新检查应当干净,再次修复不再产生补丁。"""
+    xdc = _write(tmp_path, "x.xdc", (
+        "create_clock -name sys_clk [get_ports clk]\n"
+        "set_property PACKAGE_PIN W5 [get_ports clk]\n"
+    ))
+    apply_fixes(plan_fixes([xdc], board="basys3"))
+    again = plan_fixes([xdc], board="basys3")
+    assert again.patches == []
+    assert again.skipped == []
+
+
+# -- 端口名写进花括号前必须安全 ------------------------------------------------- #
+
+@pytest.mark.parametrize("token", ["led[0]", r"led\[0\]", '"led[0]"'])
+def test_bus_bit_patch_keeps_following_lines(tmp_path, token):
+    """端口名被截断时会写出不闭合的花括号,把后面的约束全部吞掉。"""
+    xdc = _write(tmp_path, "bus.xdc", (
+        f"set_property PACKAGE_PIN U16 [get_ports {token}]\n"
+        "set_property -dict {PACKAGE_PIN W5 IOSTANDARD LVCMOS33} [get_ports clk]\n"
+    ))
+    apply_fixes(plan_fixes([xdc], board="basys3"))
+    text = xdc.read_text(encoding="utf-8")
+    assert "IOSTANDARD LVCMOS33 [get_ports {led[0]}];" in text
+    if "\\" in token:  # 未转义的 led[0] 依赖 Vivado 对 [数字] 的特殊处理,标准 Tcl 不认
+        assert len(_tcl_commands(text)) == 3
+
+
+def test_tcl_variable_port_skipped(tmp_path):
+    """花括号会阻止变量替换,[get_ports $p] 不能自动补成 [get_ports {$p}]。"""
+    xdc = _write(tmp_path, "var.xdc", (
+        "set p {led[0]}\n"
+        "set_property PACKAGE_PIN U16 [get_ports $p]\n"
+    ))
+    original = xdc.read_bytes()
+    rep = plan_fixes([xdc], board="basys3")
+    assert rep.patches == []
+    assert any(i.rule == "MISSING_IOSTANDARD" for i in rep.skipped)
+    apply_fixes(rep)
+    assert xdc.read_bytes() == original
+
+
+# -- 无法确认电平时不能写入默认值 ------------------------------------------------ #
+
+@pytest.mark.parametrize("statement", [
+    "set_property IOSTANDARD LVCMOS18 [get_ports [list clk rst]]\n",
+    "set_property IOSTANDARD LVCMOS18 [all_inputs]\n",
+    "set_property IOSTANDARD LVCMOS18 [get_ports {\n    clk\n}]\n",
+])
+def test_existing_iostd_not_overridden(tmp_path, statement):
+    """已有 LVCMOS18,补一行 LVCMOS33 会因为写在后面而覆盖真实电平。"""
+    xdc = _write(tmp_path, "v18.xdc",
+        statement + "set_property PACKAGE_PIN W5 [get_ports clk]\n")
+    original = xdc.read_bytes()
+    rep = plan_fixes([xdc], board="basys3")
+    assert rep.patches == []
+    apply_fixes(rep)
+    assert xdc.read_bytes() == original
+
+
+# -- 写回时只能多出补丁内容 ------------------------------------------------------ #
+
+@pytest.mark.parametrize("raw", [
+    # 混用 CRLF 与 LF:没改的行必须逐字节不变
+    b"# a\r\n# b\nset_property PACKAGE_PIN U16 [get_ports a]\r\n# c\n",
+    b"# a\r\nset_property PACKAGE_PIN U16 [get_ports a]\n# c\r\n",
+    # 换页符、NEL、行分隔符不是 Tcl 的换行。拆开后注释后半段会变成生效的命令
+    ("# old\x0cset_property PACKAGE_PIN A1 [get_ports z]\n"
+     "# old\u2028create_clock -period 1 [get_ports z]\n"
+     "# old\x85set_property PACKAGE_PIN A2 [get_ports z]\n"
+     "set_property PACKAGE_PIN U16 [get_ports a]\n").encode(),
+    b"set_property PACKAGE_PIN U16 [get_ports a]",
+    b"\xef\xbb\xbfset_property PACKAGE_PIN U16 [get_ports a]\r\n",
+])
+def test_apply_only_adds_patch_line(tmp_path, raw):
+    xdc = tmp_path / "x.xdc"
+    xdc.write_bytes(raw)
+    rep = plan_fixes([xdc], board="basys3")
+    assert [p.rule for p in rep.patches] == ["MISSING_IOSTANDARD"]
+    apply_fixes(rep)
+    data = xdc.read_bytes()
+    added = re.search(rb"(\r\n|\n)set_property IOSTANDARD [^\r\n]*", data)
+    assert added is not None
+    assert data[:added.start()] + data[added.end():] == raw
+
+
+def test_modify_keeps_other_line_endings(tmp_path):
+    xdc = tmp_path / "clk.xdc"
+    xdc.write_bytes(b"# a\r\ncreate_clock -name c [get_ports clk]\n# b\r\n# c\n")
+    apply_fixes(plan_fixes([xdc], board="basys3"))
+    lines = xdc.read_bytes().split(b"\n")
+    assert lines[0] == b"# a\r"
+    assert b"-period 10.0" in lines[1] and not lines[1].endswith(b"\r")
+    assert lines[2:] == [b"# b\r", b"# c", b""]
+
+
+# -- 失败时不得丢掉已有备份 ------------------------------------------------------ #
+
+def test_write_failure_keeps_previous_backup(tmp_path, monkeypatch):
+    """文件被占用导致写回失败时,上一次留下的 .bak 必须原样保留。"""
+    import vivado_mcp.analysis.xdc_auto_fixer as fixer_mod
+
+    xdc = _write(tmp_path, "x.xdc", "set_property PACKAGE_PIN U16 [get_ports foo]\n")
+    bak = _write(tmp_path, "x.xdc.bak", "# 上一次修改前的版本\n")
+    previous = bak.read_bytes()
+    original = xdc.read_bytes()
+    rep = plan_fixes([xdc], board="basys3")
+
+    def _boom(src, dst):
+        raise PermissionError("[WinError 5] 拒绝访问")
+
+    monkeypatch.setattr(fixer_mod.os, "replace", _boom)
+    applied = apply_fixes(rep)
+    assert len(applied.failed_files) == 1
+    assert xdc.read_bytes() == original
+    assert bak.read_bytes() == previous
+
+
+def test_backup_failure_keeps_previous_backup(tmp_path, monkeypatch):
+    """复制备份中途失败(如磁盘写满)时,旧 .bak 不能只剩半截。"""
+    import vivado_mcp.analysis.xdc_auto_fixer as fixer_mod
+
+    xdc = _write(tmp_path, "x.xdc", "set_property PACKAGE_PIN U16 [get_ports foo]\n")
+    bak = _write(tmp_path, "x.xdc.bak", "# 上一次修改前的版本\n")
+    previous = bak.read_bytes()
+    original = xdc.read_bytes()
+    rep = plan_fixes([xdc], board="basys3")
+
+    def _disk_full(src, dst):
+        Path(dst).write_bytes(b"set_")
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(fixer_mod.shutil, "copy2", _disk_full)
+    applied = apply_fixes(rep)
+    assert applied.files_modified == []
+    assert "创建备份" in applied.failed_files[0][1]
+    assert xdc.read_bytes() == original
+    assert bak.read_bytes() == previous

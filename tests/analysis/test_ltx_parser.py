@@ -235,3 +235,17 @@ class TestDataclasses:
         hub = LtxCore(name="dbg_hub", core_type="XSDB_V3", spec="s", ip_name="")
         assert ila.is_ila and not ila.is_dbg_hub
         assert hub.is_dbg_hub and not hub.is_ila
+
+
+def test_utf8_bom_is_accepted(tmp_path):
+    """Windows 编辑器另存时会加 BOM,内容仍是合法 JSON。"""
+    p = tmp_path / "bom.ltx"
+    p.write_bytes(b"\xef\xbb\xbf" + Path(_SAMPLE).read_bytes())
+    assert parse_ltx(str(p)).cores == parse_ltx(_SAMPLE).cores
+
+
+def test_xml_with_bom_keeps_specific_message(tmp_path):
+    p = tmp_path / "old.ltx"
+    p.write_bytes(b'\xef\xbb\xbf<?xml version="1.0"?>\n<LTX></LTX>\n')
+    with pytest.raises(ValueError, match="XML"):
+        parse_ltx(str(p))

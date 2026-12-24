@@ -11,6 +11,8 @@
   - parse_ltx     —— get_hw_probes 需板子在手 + 活 hw session;离线读探针清单。
 """
 
+import asyncio
+
 from mcp.server.mcpserver import Context
 
 from vivado_mcp.analysis.bit_header_parser import format_bit as _format_bit
@@ -55,7 +57,8 @@ async def parse_bit_header(file_path: str, ctx: Context = None) -> str:
         file_path: .bit 文件的绝对路径。
     """
     try:
-        header = _parse_bit(file_path)
+        # 大比特流要读完整个文件算 SHA256,放到线程里,不阻塞其他工具
+        header = await asyncio.to_thread(_parse_bit, file_path)
     except (FileNotFoundError, ValueError) as e:
         return f"[ERROR] .bit 解析失败: {e}"
     return _format_bit(header)

@@ -16,6 +16,15 @@ MAX_RESULTS = 1000
 MAX_OUTPUT_BYTES = 512 * 1024
 
 
+# IEEE 1364 规定 real 按 printf %.16g 输出，除零等会得到 nan/inf；
+# Windows C 运行库写作 1.#QNAN、-1.#IND、1.#INF 或 -nan(ind)。
+_REAL_RE = re.compile(
+    r"[+-]?(?:(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?"
+    r"|inf(?:inity)?|nan(?:\(\w*\))?|1\.#(?:qnan|snan|ind|inf)0*)",
+    re.IGNORECASE | re.ASCII,
+)
+
+
 class VcdError(ValueError):
     """带机器可读错误码的 VCD 输入错误。"""
 
@@ -189,6 +198,24 @@ def _validate_query(signals, start_time, end_time, max_events, condition):
         raise VcdError("invalid_input", "condition 查询必须选择 signals。")
 
 
+def _decode(raw):
+    """解码 VCD，返回 (文本, 编码提示)。
+
+    中文 Windows 上 $date、$comment 可能是 GBK，信号数据仍是 ASCII。GBK 尾字节和
+    替换符都不会占用空白、$、#，因此不影响分词；identifier 和值仍按 ASCII 严格检查。
+    """
+    try:
+        return raw.decode("utf-8-sig"), None
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gbk"), "文件不是 UTF-8，已按 GBK 解码。"
+    except UnicodeDecodeError:
+        return raw.decode("utf-8", errors="replace"), (
+            "文件不是 UTF-8 或 GBK，无法识别的字符已替换；含这些字符的名称不可靠。"
+        )
+
+
 def query_vcd(
     file_path: str,
     signals: list[str] | None = None,
@@ -214,10 +241,7 @@ def query_vcd(
         raw = stream.read(MAX_FILE_BYTES + 1)
     if len(raw) > MAX_FILE_BYTES:
         raise VcdError("file_too_large", "VCD 文件超过 32 MiB 限制。")
-    try:
-        text = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise VcdError("malformed_vcd", "VCD 必须为 UTF-8/ASCII 文本。") from None
+    text, encoding_warning = _decode(raw)
     if "\x00" in text:
         raise VcdError("malformed_vcd", "VCD 文本包含 NUL 字节。")
     token_source = _Tokens(text)
@@ -252,6 +276,8 @@ def query_vcd(
         "simulation_verdict": "not_evaluated",
         "warnings": [] if timescale else ["未声明 timescale，无法转换为物理时间。"],
     }
+    if encoding_warning:
+        result["warnings"].append(encoding_warning)
     if not selected:
         result["result_truncated"] = len(declarations) > max_events
         result["hierarchy"] = sorted({
@@ -366,9 +392,7 @@ def _scan(tokens, widths, selected, predicate, result, start, end, limit):
                     bit_value = _bits(bit_value, widths[identifier])
                 elif not bit_value:
                     raise VcdError("malformed_vcd", "VCD real/string 值为空。")
-                elif token[0] in "rR" and not re.fullmatch(
-                    r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", bit_value,
-                ):
+                elif token[0] in "rR" and not _REAL_RE.fullmatch(bit_value):
                     raise VcdError("malformed_vcd", "VCD real 值无效。")
                 data_seen = True
                 if identifier in identifiers:

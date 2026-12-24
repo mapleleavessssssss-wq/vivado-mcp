@@ -29,6 +29,16 @@
   “已消除”,也不覆盖上次快照。存在用户目录里的快照按工程分开。
 - 违例路径的 IOB 建议直接填好端口名,输出端口的寄存器位置改为端口之前。时钟名带特殊字符时,
   建议里的命令也能直接使用。
+- `xdc_auto_fix` 写入的行尾注释前补上分号。缺分号时 Tcl 会把注释当成命令参数,约束可能不会生效。
+  `xdc_lint` 新增 `COMMENT_NO_SEMICOLON`,报告缺分号的行尾注释。
+- XDC 解析支持 `[get_ports led[0]]`、`led\[0\]` 和双引号写法,不再截断端口名,也不再写出不闭合的花括号。
+- `xdc_auto_fix` 不再覆盖用 `[list ...]`、`[all_inputs]`、`-filter`、变量或跨行花括号设置的 IOSTANDARD。
+  无法确认时提示 `IOSTANDARD_UNRESOLVED`,不生成补丁。
+- `xdc_auto_fix` 写回时,没有补丁的行逐字节不变,行尾也保持原样。写回失败时保留已有的 `.bak` 备份。
+- `verilog_compile_check` 不再因注释、字符串内容,或只含 package、interface、class、宏定义的文件而误报。
+- VCD 的日期或注释含 GBK 字符、无关的 real 信号为 `nan` 或 `inf` 时,仍可查询波形。
+- `parse_bit_header` 支持超过 10 MB 的 `.bit` 文件。文件不完整时会提示 `[WARN]`,缺少器件信息时直接报错。
+- 离线解析 `.xpr` 时,仿真顶层取自当前激活的仿真集。带 BOM 的 `.ltx` 文件也能读取。
 
 ### 文档
 

@@ -702,6 +702,8 @@ async def xdc_lint(
     - DUPLICATE_PORT:同 port 被多次约束不同引脚(后者覆盖)
     - CLOCK_NO_PERIOD:create_clock 缺 -period
     - PIN_CONFLICT_CROSS_FILE:多个 XDC 文件间的引脚冲突
+    - COMMENT_NO_SEMICOLON:行尾注释前缺分号,Tcl 会把注释当成命令参数
+    - IOSTANDARD_UNRESOLVED:写法无法静态展开,不能确认端口是否已设 IOSTANDARD(仅提示)
 
     Args:
         xdc_paths: 要检查的 XDC 文件路径列表。若不传,则从当前 session 的项目里
@@ -741,6 +743,7 @@ async def xdc_auto_fix(
     默认 dry_run=True 只预览补丁,确认无误后调用 dry_run=False 实际写回。
     写回前会为每个被修改文件生成同名 .bak 备份;注意 **.bak 只保留最近一次
     修改前的版本**(再次写回会覆盖上一次的 .bak,与 ``sed -i.bak`` 同语义)。
+    写回失败时原有的 .bak 保持不变。
 
     **只修**这两类问题(其他需要人工判断):
     - MISSING_IOSTANDARD —— 在 PACKAGE_PIN 行之后插入 IOSTANDARD 语句
@@ -748,6 +751,7 @@ async def xdc_auto_fix(
 
     **绝对不碰**:
     - PIN_CONFLICT / DUPLICATE_PORT / PIN_CONFLICT_CROSS_FILE(冲突问题必须人改)
+    - IOSTANDARD_UNRESOLVED 的端口(可能已经设过,补默认值会覆盖真实电平)
 
     Args:
         xdc_paths: XDC 文件路径列表。不传则从当前 session 的项目里抓。

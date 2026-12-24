@@ -1,13 +1,14 @@
 """.bit 比特流头部解析器测试。
 
 覆盖核心解析（对合成 fixture 断言字段）、降级路径（缺段）、
-边界（文件不存在 / 空 / 截断 / 过大 / 非 .bit）。
+边界（文件不存在 / 空 / 截断 / 大文件 / 非 .bit）。
 """
 
 from __future__ import annotations
 
 import hashlib
 import struct
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -216,9 +217,84 @@ class TestParseBitErrors:
         with pytest.raises(ValueError, match="'a' 段引导"):
             parse_bit(str(bad))
 
-    def test_file_too_large(self, tmp_path):
-        """文件超过 10MB 上限抛 ValueError。"""
+    def test_large_non_bit_rejected_by_magic(self, tmp_path):
+        """大文件不是 .bit 时按前导报错，不再受 10MB 限制。"""
         big = tmp_path / "huge.bit"
         big.write_bytes(b"\x00" * (10 * 1024 * 1024 + 1))
-        with pytest.raises(ValueError, match="过大"):
+        with pytest.raises(ValueError, match="前导"):
             parse_bit(str(big))
+
+
+def test_large_bitstream_uses_bounded_memory(tmp_path):
+    """未压缩的 7K325T 比特流约 11MB,UltraScale+ 更大;内存占用不能随文件增长。"""
+    raw = _build_bit(payload_len=24 * 1024 * 1024)
+    bit = tmp_path / "k7.bit"
+    bit.write_bytes(raw)
+    expected = (len(raw), hashlib.sha256(raw).hexdigest())
+    del raw
+    tracemalloc.start()
+    try:
+        r = parse_bit(str(bit))
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert r.part_raw == "7k325tffg900"
+    assert r.bitstream_size == 24 * 1024 * 1024
+    assert (r.file_size, r.sha256) == expected
+    assert peak < 4 * 1024 * 1024
+
+
+def test_longest_possible_header(tmp_path):
+    """四个段都取 2 字节长度字段的最大值时,头部仍要完整读到。"""
+    text = "x" * 65534  # 加上结尾 NUL 正好 65535
+    bit = tmp_path / "long.bit"
+    bit.write_bytes(_build_bit(design=text, part=text, date=text, time=text))
+    r = parse_bit(str(bit))
+    assert (r.design, r.part_raw, r.date, r.time) == (text, text, text, text)
+    assert r.bitstream_size == 64
+
+
+# ====================================================================== #
+#  截断的文件必须说明不完整
+# ====================================================================== #
+
+
+class TestTruncatedBit:
+    """复制或下载中断的 .bit 不能看起来像正常结果。"""
+
+    def test_missing_part_is_error(self, tmp_path):
+        """在器件段之前截断:防错板比对没有依据,不能返回空器件名。"""
+        raw = _build_bit()
+        bit = tmp_path / "t.bit"
+        bit.write_bytes(raw[:raw.index(b"b\x00\x0d")])
+        with pytest.raises(ValueError, match="器件"):
+            parse_bit(str(bit))
+
+    def test_incomplete_payload_warns(self, tmp_path):
+        """payload 少于 'e' 段声明的长度:字段照常返回,同时说明缺多少。"""
+        bit = tmp_path / "t.bit"
+        bit.write_bytes(_build_bit(payload_len=64)[:-24])
+        r = parse_bit(str(bit))
+        assert r.part_raw == "7k325tffg900"
+        assert len(r.warnings) == 1
+        assert "64" in r.warnings[0] and "40" in r.warnings[0]
+        assert r.to_dict()["warnings"] == list(r.warnings)
+        text = format_bit(r)
+        assert text.splitlines()[1].startswith("[WARN]")
+        assert "不完整" in text
+
+    def test_header_cut_after_part_warns(self, tmp_path):
+        """在日期段之前截断:缺少的段要列出来。"""
+        raw = _build_bit(include_c=False, include_d=False, include_e=False)
+        bit = tmp_path / "t.bit"
+        bit.write_bytes(raw)
+        r = parse_bit(str(bit))
+        assert len(r.warnings) == 1
+        for name in ("日期", "时间", "比特流长度"):
+            assert name in r.warnings[0]
+        assert "构建日期: (缺失)" in format_bit(r)
+
+    def test_complete_file_has_no_warning(self):
+        r = parse_bit(str(_SAMPLE))
+        assert r.warnings == ()
+        assert "[WARN]" not in format_bit(r)

@@ -120,7 +120,7 @@ def test_file_limits_and_encoding(tmp_path, monkeypatch):
     with pytest.raises(VcdError, match="32 MiB"):
         query_vcd(str(path))
     path.write_bytes(b"\xff")
-    with pytest.raises(VcdError, match="UTF-8"):
+    with pytest.raises(VcdError, match="头部"):
         query_vcd(str(path))
 
 
@@ -253,4 +253,65 @@ def test_spaced_vector_ranges_are_supported(tmp_path, bit_range):
 def test_spaced_invalid_vector_range_is_still_rejected(tmp_path):
     path = _vcd(tmp_path, "", "$var wire 8 ! data [ 7 : ] $end $enddefinitions $end\n")
     with pytest.raises(VcdError, match="位范围"):
+        query_vcd(path)
+
+
+# -- 头部说明文字的编码 ---------------------------------------------------------- #
+
+_PLAIN_HEADER = (
+    "$scope module top $end\n$var wire 1 ! clk $end\n$upscope $end\n"
+    "$timescale 1ns $end\n$enddefinitions $end\n#0\n0!\n#5\n1!\n"
+)
+
+
+@pytest.mark.parametrize("note", [
+    "$date 2026年12月24日 星期四 $end\n".encode("gbk"),
+    "$comment 握手波形 $end\n".encode("gbk"),
+    b"$comment caf\xe9 \xff $end\n",  # 既不是 UTF-8 也不是 GBK
+])
+def test_non_utf8_header_text_is_accepted(tmp_path, note):
+    """信号数据都是 ASCII 时,日期和注释的编码不应让整个文件被拒绝。"""
+    path = tmp_path / "gbk.vcd"
+    path.write_bytes(note + _PLAIN_HEADER.encode())
+    result = query_vcd(str(path), ["top.clk"])
+    assert result["initial_values"] == {"top.clk": "0"}
+    assert result["events"] == [{"time": 5, "values": {"top.clk": "1"}}]
+    assert any("UTF-8" in item for item in result["warnings"])
+
+
+def test_utf8_file_has_no_encoding_warning(tmp_path):
+    path = tmp_path / "utf8.vcd"
+    path.write_bytes("$comment 握手波形 $end\n".encode() + _PLAIN_HEADER.encode())
+    assert query_vcd(str(path), ["top.clk"])["warnings"] == []
+
+
+@pytest.mark.parametrize("raw", [
+    _PLAIN_HEADER.encode().replace(b"1!", b"1\xb5\xe7"),
+    _PLAIN_HEADER.encode().replace(b"wire 1 !", b"wire 1 \xff"),
+])
+def test_non_ascii_signal_data_still_rejected(tmp_path, raw):
+    path = tmp_path / "bad.vcd"
+    path.write_bytes(raw)
+    with pytest.raises(VcdError):
+        query_vcd(str(path), ["top.clk"])
+
+
+@pytest.mark.parametrize("value", [
+    "nan", "-nan", "inf", "-inf", "NaN", "Infinity",
+    "-nan(ind)", "1.#QNAN", "-1.#IND", "1.#INF",  # Windows C 运行库的写法
+])
+def test_non_finite_real_does_not_block_other_signals(tmp_path, value):
+    """real 按 printf %.16g 输出,除零会得到 nan/inf;查询别的信号不应失败。"""
+    path = _vcd(tmp_path, f"#0\n0!\nr{value} %\n#5\n1!\n", (
+        "$timescale 1ns $end\n$var wire 1 ! clk $end\n$var real 64 % r $end\n"
+        "$enddefinitions $end\n"
+    ))
+    result = query_vcd(path, ["clk"])
+    assert result["events"] == [{"time": 5, "values": {"clk": "1"}}]
+
+
+@pytest.mark.parametrize("value", ["nano", "infx", "1.#", "nan1", "--inf", "(ind)"])
+def test_malformed_non_finite_real_is_rejected(tmp_path, value):
+    path = _vcd(tmp_path, f"#0 r{value} !", "$var real 1 ! v $end $enddefinitions $end\n")
+    with pytest.raises(VcdError, match="real"):
         query_vcd(path)

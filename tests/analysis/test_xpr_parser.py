@@ -299,3 +299,40 @@ def test_empty_config_to_dict():
     assert d["part"] == ""
     assert d["files"] == []
     assert d["runs"] == []
+
+
+# ====================================================================== #
+#  多个仿真集
+# ====================================================================== #
+
+
+def _xpr_with_sims(tmp_path, active: str | None, sims: list[tuple[str, str]]) -> str:
+    option = f'<Option Name="ActiveSimSet" Val="{active}"/>' if active else ""
+    filesets = "".join(
+        f'<FileSet Name="{name}" Type="SimulationSrcs"><Config>'
+        + (f'<Option Name="TopModule" Val="{top}"/>' if top else "")
+        + "</Config></FileSet>"
+        for name, top in sims
+    )
+    path = tmp_path / "multi.xpr"
+    path.write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<Project Version="7" Minor="40">'
+        f"<Configuration>{option}</Configuration>"
+        f"<FileSets>{filesets}</FileSets></Project>\n",
+        encoding="utf-8",
+    )
+    return str(path)
+
+
+@pytest.mark.parametrize("active,sims,expected", [
+    ("sim_1", [("sim_1", "tb_a"), ("sim_2", "tb_b")], "tb_a"),
+    ("sim_2", [("sim_1", "tb_a"), ("sim_2", "tb_b")], "tb_b"),
+    # 激活的仿真集没有设置顶层:如实显示未设置,不能拿别的仿真集顶替
+    ("sim_1", [("sim_1", ""), ("sim_2", "tb_b")], ""),
+    # 没有记录激活项,或激活项不存在:取第一个有顶层的仿真集
+    (None, [("sim_1", "tb_a"), ("sim_2", "tb_b")], "tb_a"),
+    ("sim_9", [("sim_1", ""), ("sim_2", "tb_b"), ("sim_3", "tb_c")], "tb_b"),
+])
+def test_sim_top_follows_active_sim_set(tmp_path, active, sims, expected):
+    cfg = parse_xpr(_xpr_with_sims(tmp_path, active, sims))
+    assert cfg.sim_top == expected

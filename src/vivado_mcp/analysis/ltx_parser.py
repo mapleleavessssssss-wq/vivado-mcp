@@ -209,7 +209,8 @@ def parse_ltx(file_path: str) -> LtxConfig:
             f"上限 {_MAX_FILE_SIZE / 1024 / 1024:.0f}MB"
         )
 
-    with open(file_path, "r", encoding="utf-8", errors="replace") as f:
+    # utf-8-sig:Windows 编辑器另存的文件可能带 BOM
+    with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
         text = f.read()
 
     # 嗅探首个非空字符判断格式：{ = JSON，< = 旧版 XML

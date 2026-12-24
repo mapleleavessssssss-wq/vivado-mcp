@@ -89,7 +89,7 @@ class XprConfig:
     minor: str = ""            # <Project Minor=>
     part: str = ""             # 工程 Part（Configuration 下 Option Name="Part"）
     top: str = ""              # 顶层模块（DesignSrcs 的 TopModule）
-    sim_top: str = ""          # 仿真顶层（SimulationSrcs 的 TopModule）
+    sim_top: str = ""          # 仿真顶层（当前激活仿真集的 TopModule）
     active_sim_set: str = ""   # ActiveSimSet
     xsim_radix: str = ""       # XSimRadix
     default_lib: str = ""      # DefaultLib
@@ -329,14 +329,20 @@ def parse_xpr(file_path: str) -> XprConfig:
             cfg.default_lib = val
 
     # FileSets
+    sim_tops: dict[str, str] = {}  # 仿真集名 → TopModule（未设置为空串）
     for fs in root.findall("./FileSets/FileSet"):
         fs_files, fs_top = _parse_fileset(fs, macros)
         cfg.files.extend(fs_files)
         fs_type = fs.get("Type", "")
         if fs_type == "DesignSrcs" and fs_top:
             cfg.top = fs_top
-        elif fs_type == "SimulationSrcs" and fs_top:
-            cfg.sim_top = fs_top
+        elif fs_type == "SimulationSrcs":
+            sim_tops[fs.get("Name", "")] = fs_top
+    # 有多个仿真集时，仿真顶层以 ActiveSimSet 为准；没有记录时取第一个有顶层的
+    if cfg.active_sim_set in sim_tops:
+        cfg.sim_top = sim_tops[cfg.active_sim_set]
+    else:
+        cfg.sim_top = next((top for top in sim_tops.values() if top), "")
 
     # Runs
     for run_el in root.findall("./Runs/Run"):

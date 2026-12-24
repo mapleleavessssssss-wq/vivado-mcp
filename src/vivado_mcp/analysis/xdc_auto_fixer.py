@@ -22,7 +22,12 @@ from datetime import date
 from pathlib import Path
 
 from vivado_mcp.analysis.xdc_linter import LintIssue, lint_xdc_files
-from vivado_mcp.analysis.xdc_parser import _ends_with_continuation, _read_xdc_text
+from vivado_mcp.analysis.xdc_parser import (
+    _ends_with_continuation,
+    _read_xdc_text,
+    _split_physical_lines,
+    _strip_comment,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -87,8 +92,25 @@ def _tag() -> str:
     return f"# auto-fixed by xdc_auto_fix {date.today().isoformat()}"
 
 
+def _with_tag(line: str) -> str:
+    """给命令行追加修复标记。
+
+    Tcl 只在命令开头识别 #,行尾注释必须先用分号结束命令(UG894),
+    否则标记会变成 set_property / create_clock 的多余参数,这条约束可能不会生效。
+    行尾已有注释时直接接在注释后面。
+    """
+    line = line.rstrip()
+    if _strip_comment(line) != line or line.endswith(";"):
+        return f"{line}  {_tag()}"
+    return f"{line};  {_tag()}"
+
+
 def _build_iostd_patch(issue: LintIssue, iostd: str) -> Patch | None:
     """为 MISSING_IOSTANDARD 构造"在原行后插入新行"的补丁。"""
+    # 端口名会写进 {花括号}:含 $ 时变量不再替换,含反斜杠或花括号时可能让括号不闭合,
+    # 把后面的约束全部吞掉 —— 这些写法交给人工处理
+    if any(ch in issue.port for ch in "$\\{}\""):
+        return None
     path = Path(issue.file)
     if not path.exists():
         return None
@@ -100,7 +122,7 @@ def _build_iostd_patch(issue: LintIssue, iostd: str) -> Patch | None:
     if encoding is None:
         logger.warning("%s 编码未知(非 UTF-8/GBK),拒绝构造补丁以免写坏文件", path)
         return None
-    lines = text.splitlines()
+    lines = [body for body, _ in _split_physical_lines(text)]
     if issue.line < 1 or issue.line > len(lines):
         return None
     trigger_line = lines[issue.line - 1]
@@ -120,9 +142,8 @@ def _build_iostd_patch(issue: LintIssue, iostd: str) -> Patch | None:
             indent += ch
         else:
             break
-    new_line = (
-        f"{indent}set_property IOSTANDARD {iostd} "
-        f"[get_ports {{{issue.port}}}]   {_tag()}"
+    new_line = _with_tag(
+        f"{indent}set_property IOSTANDARD {iostd} [get_ports {{{issue.port}}}]"
     )
     return Patch(
         file=str(path),
@@ -148,7 +169,7 @@ def _build_clock_patch(issue: LintIssue, period_ns: float) -> Patch | None:
     if encoding is None:
         logger.warning("%s 编码未知(非 UTF-8/GBK),拒绝构造补丁以免写坏文件", path)
         return None
-    lines = text.splitlines()
+    lines = [body for body, _ in _split_physical_lines(text)]
     if issue.line < 1 or issue.line > len(lines):
         return None
     original = lines[issue.line - 1]
@@ -162,11 +183,8 @@ def _build_clock_patch(issue: LintIssue, period_ns: float) -> Patch | None:
     if idx < 0:
         return None
     insert_at = idx + len("create_clock")
-    modified = (
-        original[:insert_at]
-        + f" -period {period_ns}"
-        + original[insert_at:]
-        + f"   {_tag()}"
+    modified = _with_tag(
+        original[:insert_at] + f" -period {period_ns}" + original[insert_at:]
     )
     return Patch(
         file=str(path),
@@ -215,6 +233,17 @@ def plan_fixes(
     return report
 
 
+def _restore_backup(backup: Path, previous: bytes | None) -> None:
+    """本次没有改成原文件时还原 .bak:原来有就写回旧内容,原来没有就删除。"""
+    try:
+        if previous is None:
+            backup.unlink(missing_ok=True)
+        else:
+            backup.write_bytes(previous)
+    except OSError as e:
+        logger.warning("还原备份 %s 失败: %s", backup, e)
+
+
 def apply_fixes(report: FixReport) -> FixReport:
     """把 plan_fixes 的计划实际写回磁盘。返回更新了 dry_run/files_modified 的新报告。
 
@@ -223,10 +252,11 @@ def apply_fixes(report: FixReport) -> FixReport:
     - 同一文件内,按 line 降序处理 insert_after(从下往上插,行号不会偏移)
     - modify 直接就地改
     - 编码按读取时探测的结果原样写回(UTF-8/GBK),编码未知则拒绝写,不损坏文件
-    - 保留原文件主导行尾(CRLF/LF);写回前留 .bak 备份,临时文件 + os.replace 原子落盘
+    - 每行保留自己的行尾(CRLF/LF 可混用),没有补丁的行逐字节不变
+    - 写回前留 .bak 备份,临时文件 + os.replace 原子落盘
     - .bak 只保留最近一次修改前的版本:再次 apply 会覆盖旧 .bak(sed -i.bak 同款语义)
     - 任一文件失败(读取/备份/写回)记入 failed_files(路径+具体原因),
-      写回失败时顺带删掉本次刚建的 .bak(原文件未变,留着会误导"已经修过")
+      并撤销本次的 .bak:原来没有就删除(留着会误导"已经修过"),原来有就还原旧内容
     """
     by_file: dict[str, list[Patch]] = {}
     for p in report.patches:
@@ -251,9 +281,10 @@ def apply_fixes(report: FixReport) -> FixReport:
                 (str(path), "编码既不是 UTF-8 也不是 GBK,拒绝写回以免损坏文件内容")
             )
             continue
-        # 保留原文件主导行尾:出现过 CRLF 就按 CRLF 写回(Windows XDC 普遍 CRLF)
+        # 每行保留自己的行尾,没有补丁的行逐字节不变
+        lines = _split_physical_lines(text)
+        # 文件最后一行没有换行时,插入新行要先补一个:跟随文件里出现过的行尾
         newline = "\r\n" if "\r\n" in text else "\n"
-        lines = text.splitlines()
 
         # 先处理 modify(就地改),再处理 insert_after 但按 line 降序
         # insert_after 降序避免行号偏移
@@ -266,23 +297,31 @@ def apply_fixes(report: FixReport) -> FixReport:
 
         for p in modifies:
             if 1 <= p.line <= len(lines):
-                lines[p.line - 1] = p.after_text
+                lines[p.line - 1] = (p.after_text, lines[p.line - 1][1])
 
         for p in inserts:
             if 1 <= p.line <= len(lines):
-                lines.insert(p.line, p.after_text)
+                body, eol = lines[p.line - 1]
+                lines[p.line - 1] = (body, eol or newline)
+                lines.insert(p.line, (p.after_text, eol))
 
-        new_text = newline.join(lines)
-        if text.endswith("\n"):
-            new_text += newline
+        new_text = "".join(body + eol for body, eol in lines)
 
         # 写回前留 .bak 备份(用户约束文件,改坏可恢复)
         backup = Path(str(path) + ".bak")
+        try:
+            # 先记住已有的 .bak:本次没改成时要还原,不能把用户上一次的备份弄丢
+            previous = backup.read_bytes() if backup.exists() else None
+        except OSError as e:
+            logger.warning("读取旧备份 %s 失败,跳过该文件的修复: %s", backup, e)
+            failed_files.append((str(path), f"创建备份 {backup.name} 失败: {e}"))
+            continue
         try:
             shutil.copy2(path, backup)
         except OSError as e:
             logger.warning("创建备份 %s 失败,跳过该文件的修复: %s", backup, e)
             failed_files.append((str(path), f"创建备份 {backup.name} 失败: {e}"))
+            _restore_backup(backup, previous)
             continue
 
         # 临时文件 + os.replace 原子替换,避免写一半进程被杀截断原文件
@@ -298,12 +337,9 @@ def apply_fixes(report: FixReport) -> FixReport:
                 tmp_path.unlink(missing_ok=True)
             except OSError as e2:
                 logger.warning("清理临时文件 %s 失败: %s", tmp_path, e2)
-            # 原文件没改成,刚建的 .bak 与原文件内容相同 —— 删掉,
+            # 原文件没改成,刚建的 .bak 与原文件内容相同,
             # 留着会误导用户以为"已经修过一轮"
-            try:
-                backup.unlink(missing_ok=True)
-            except OSError as e3:
-                logger.warning("清理备份 %s 失败: %s", backup, e3)
+            _restore_backup(backup, previous)
             continue
 
     # 复制一份,把 dry_run=False
