@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.3.29] — 2026-12-24
+
+> 本版新增一条生成环境报告的命令,修好新版 Vivado 的自动检测,并重写了 README。
+> MCP 工具、TCP 协议和 `vivado_mcp_server.tcl` 都没变,已安装的 `Vivado_init.tcl` 不用重装。
+
 ### 新增
 
 - `vivado-mcp doctor --report`:输出可直接贴到 GitHub issue 的 Markdown 环境报告,
@@ -14,7 +19,6 @@
   `AMDDesignTools`。以前这类安装必须手动设 `VIVADO_PATH`,而且版本号显示为 `unknown`。
   两种目录并存时,仍优先选旧目录里的版本,和以前一致。
   目录结构依据 AMD UG973,没有在 2025.x 真机上验证。
-
 - `vivado-mcp doctor` 遇到无法访问的客户端配置(权限不足、Windows 不受信任的装入点)时
   不再整个崩溃,而是把这一项标为 critical,其余检查照常完成。
 
