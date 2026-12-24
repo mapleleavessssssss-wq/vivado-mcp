@@ -57,6 +57,10 @@ class SessionState(str, Enum):
     DEAD = "dead"  # D4: socket 断开 / 进程崩溃 / 用户关闭 GUI
 
 
+class SessionBusyError(RuntimeError):
+    """上一条命令还没返回,本次命令没有发送。会话仍然有效,稍后可以重试。"""
+
+
 class BaseSession(ABC):
     """Vivado 会话抽象基类。
 

@@ -14,7 +14,12 @@ import collections
 import logging
 import time
 
-from vivado_mcp.vivado.base_session import BaseSession, SessionState, vivado_child_env
+from vivado_mcp.vivado.base_session import (
+    BaseSession,
+    SessionBusyError,
+    SessionState,
+    vivado_child_env,
+)
 from vivado_mcp.vivado.tcl_utils import (
     TclResult,
     clean_output,
@@ -28,6 +33,11 @@ logger = logging.getLogger(__name__)
 
 # stderr 缓冲区保留的最近行数（避免内存无限增长）
 _STDERR_RING_SIZE = 200
+
+# 管道单行上限。asyncio 默认 64KB,而 Tcl 列表整个打在一行,get_cells 之类很容易超过。
+# 超限时 readline 抛异常,剩下的输出留在管道里混进下一条命令;stderr 的读取任务也会
+# 退出,管道写满后 Vivado 卡住。结果本来就要完整收进内存,所以放宽到实际不会触及。
+_PIPE_LINE_LIMIT = 1 << 30
 
 
 class SubprocessSession(BaseSession):
@@ -90,6 +100,7 @@ class SubprocessSession(BaseSession):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=vivado_child_env(),
+                limit=_PIPE_LINE_LIMIT,
             )
         except (OSError, FileNotFoundError) as e:
             self._state = SessionState.ERROR
@@ -207,6 +218,7 @@ class SubprocessSession(BaseSession):
 
         Raises:
             RuntimeError: 会话未启动或已停止。
+            SessionBusyError: 上一条超时的命令还没返回,本次命令未发送。
             asyncio.TimeoutError: 命令执行超时。
         """
         if self._closing or not self.is_alive:
@@ -218,7 +230,7 @@ class SubprocessSession(BaseSession):
             if self._closing:
                 raise RuntimeError(f"会话 '{self.session_id}' 正在关闭，拒绝执行新命令。")
             if self._inflight_task is not None and not self._inflight_task.done():
-                raise RuntimeError(
+                raise SessionBusyError(
                     f"会话 '{self.session_id}' 的上一条命令仍在执行。"
                     "请稍后重试；不会向同一 Vivado 会话并发发送新命令。"
                 )

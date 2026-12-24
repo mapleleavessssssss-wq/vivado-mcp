@@ -9,6 +9,9 @@
 - TclResult.summary 截断逻辑
 """
 
+import sys
+from pathlib import Path
+
 import pytest
 
 from vivado_mcp.vivado.tcl_utils import (
@@ -19,6 +22,7 @@ from vivado_mcp.vivado.tcl_utils import (
     make_sentinel_pattern,
     tcl_quote,
     to_tcl_path,
+    to_tcl_script_path,
     validate_identifier,
     wrap_command,
 )
@@ -226,6 +230,20 @@ class TestToTclPath:
 
 
 # ====================================================================== #
+#  to_tcl_script_path：写进脚本文件的路径
+# ====================================================================== #
+
+@pytest.mark.parametrize(
+    ("platform", "expected"),
+    [("win32", r'"C:/\u5f20/\ud842\udfb7 \$a.tcl"'), ("linux", r'"C:/张/𠮷 \$a.tcl"')],
+)
+def test_script_path_by_platform(monkeypatch, platform, expected):
+    """Windows 上按 UTF-16 单元转义，其他系统只转义 Tcl 特殊字符。"""
+    monkeypatch.setattr(sys, "platform", platform)
+    assert to_tcl_script_path(Path("C:/张/𠮷 $a.tcl")) == expected
+
+
+# ====================================================================== #
 #  clean_output：输出清洗
 # ====================================================================== #
 
@@ -243,6 +261,32 @@ class TestCleanOutput:
         result = clean_output(raw)
         assert "Vivado%" not in result
         assert "some output" in result
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Vivado Synthesis Defaults",
+            "Vivado v2019.1 (64-bit)\nSW Build 2552052",
+            "strategies:\nVivado Implementation Defaults\nPerformance_Explore",
+            "VivadoProjects/top.v",
+        ],
+    )
+    def test_keeps_output_that_starts_with_vivado(self, text):
+        """只有带 % 的才是提示符。综合策略名、版本号本来就以 Vivado 开头。"""
+        assert clean_output(text) == text
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("Vivado% Vivado% done", "done"),
+            ("first\nVivado% \nsecond", "first\nsecond"),
+            ("first\nVivado%   indented", "first\n  indented"),
+        ],
+        ids=["repeated", "prompt-only-line", "keeps-indent"],
+    )
+    def test_strips_only_the_prompt_itself(self, raw, expected):
+        """管道里没有回车回显,提示符会连着出现;它后面的缩进属于输出内容。"""
+        assert clean_output(raw) == expected
 
     def test_collapses_blank_lines(self):
         """连续 3+ 空行合并为 2 行。"""

@@ -34,8 +34,18 @@ from pathlib import Path
 
 from vivado_mcp.tcl_scripts import QUERY_CURRENT_PROJECT, QUERY_VIVADO_PROCESS
 from vivado_mcp.vivado import win32_dialogs
-from vivado_mcp.vivado.base_session import BaseSession, SessionState, vivado_child_env
-from vivado_mcp.vivado.tcl_utils import TclResult, clean_output, decode_vivado_output
+from vivado_mcp.vivado.base_session import (
+    BaseSession,
+    SessionBusyError,
+    SessionState,
+    vivado_child_env,
+)
+from vivado_mcp.vivado.tcl_utils import (
+    TclResult,
+    clean_output,
+    decode_vivado_output,
+    to_tcl_script_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -391,23 +401,31 @@ def _query_current_project(
 
 def _query_vivado_process(
     host: str, port: int, timeout: float = _PROC_QUERY_TIMEOUT
-) -> tuple[int | None, str | None, str]:
-    """一次性独立短连接查询真实 vivado pid 和 pwd,返回 ``(pid, pwd, 失败原因)``。"""
+) -> tuple[int | None, str | None, str | None, str]:
+    """一次性独立短连接查询真实 vivado pid、pwd 和归属标记。
+
+    Returns:
+        ``(pid, pwd, 归属标记, 失败原因)``。标记为空串表示不是 MCP 启动的,
+        None 表示没得到回答。
+    """
     output, reason = _query_short_connection(host, port, QUERY_VIVADO_PROCESS, timeout)
     if output is None:
-        return None, None, reason
+        return None, None, None, reason
 
     pid: int | None = None
     cwd: str | None = None
+    spawn: str | None = None
     for line in output.splitlines():
         if line.startswith("VMCP_PROC_PID:"):
             value = line[len("VMCP_PROC_PID:"):].strip()
             pid = int(value) if value.isdecimal() else None
         elif line.startswith("VMCP_PROC_CWD:"):
             cwd = line[len("VMCP_PROC_CWD:"):].strip() or None
+        elif line.startswith("VMCP_PROC_SPAWN:"):
+            spawn = line[len("VMCP_PROC_SPAWN:"):].strip()
     if pid is None:
-        return None, cwd, f"输出缺 VMCP_PROC_PID 标记,前 200 字: {output[:200]!r}"
-    return pid, cwd, ""
+        return None, cwd, spawn, f"输出缺 VMCP_PROC_PID 标记,前 200 字: {output[:200]!r}"
+    return pid, cwd, spawn, ""
 
 
 def _cleanup_tmp_scripts_atexit() -> None:
@@ -485,6 +503,11 @@ class GuiSession(BaseSession):
         self._launcher_pid: int | None = None
         # 真实 vivado.exe 的 pid(Tcl [pid]),查询失败时为 None。
         self._vivado_pid: int | None = None
+        # 本次 spawn 的归属标记,随环境变量和临时脚本带进子进程;连上后核对,
+        # 防止把占着端口的别人的 Vivado 当成自己的。
+        self._spawn_token: str = ""
+        # 连上的 Vivado 报告的标记。None = 没得到回答。
+        self._reported_token: str | None = None
         # 实际工作目录:优先用 Tcl [pwd],查询失败时 spawn 路径用传给子进程的目录。
         self._cwd: str | None = None
         # 本实例专用工作目录;退回继承调用方目录或 attach 时为 None。
@@ -650,6 +673,7 @@ class GuiSession(BaseSession):
         self._launcher_log_path = None
         self._launcher_pid = None
         self._vivado_pid = None
+        self._reported_token = None
         self._cwd = None
         self._workdir = None
         self._workdir_warning = ""
@@ -712,6 +736,7 @@ class GuiSession(BaseSession):
                 raise RuntimeError(str(e)) from e
 
             spawn_path = self._prepare_workdir()
+            self._spawn_token = uuid.uuid4().hex
 
             try:
                 self._startup_log_path = _new_startup_log_path(self.session_id)
@@ -726,8 +751,9 @@ class GuiSession(BaseSession):
                     mode="w", suffix=".tcl", delete=False, encoding="utf-8"
                 ) as tmp:
                     tmp.write(f"set ::VMCP_PORT_PREF {target_port}\n")
+                    tmp.write(f"set ::VMCP_SPAWN_TOKEN {self._spawn_token}\n")
                     # -notrace:否则整份脚本逐行回显进日志,诊断的日志尾部全是 ## 行
-                    tmp.write(f'source -notrace "{script_path.as_posix()}"\n')
+                    tmp.write(f"source -notrace {to_tcl_script_path(script_path)}\n")
                     tmp_script = tmp.name
                 self._tmp_script = tmp_script
                 # atexit 兜底:MCP 进程被强杀时仍会清理
@@ -745,7 +771,10 @@ class GuiSession(BaseSession):
                         stdin=asyncio.subprocess.DEVNULL,
                         stdout=launcher_log,
                         stderr=asyncio.subprocess.STDOUT,
-                        env=vivado_child_env(),
+                        env={
+                            **(vivado_child_env() or os.environ),
+                            "VMCP_SPAWN_TOKEN": self._spawn_token,
+                        },
                         # None = 继承调用方目录(独立工作目录不可用时的退回路径)
                         cwd=str(self._workdir) if self._workdir is not None else None,
                     )
@@ -804,11 +833,11 @@ class GuiSession(BaseSession):
                             f"端口 {target_port}"
                         )
                         logger.info(msg)
-                        return (
-                            msg
-                            + await self._process_banner()
-                            + await self._current_project_hint()
-                        )
+                        process_note = await self._process_banner()
+                        if spawned and self._connected_to_foreign():
+                            process_note = process_note.removesuffix(self._workdir_warning)
+                            msg = await self._hand_over_to_foreign(target_port)
+                        return msg + process_note + await self._current_project_hint()
                     logger.debug(
                         "端口 %d 握手失败（可能是其他产品的 server），重试",
                         target_port,
@@ -842,6 +871,46 @@ class GuiSession(BaseSession):
             if spawned:
                 _PENDING_SPAWN_PORTS.discard(target_port)
 
+    def _connected_to_foreign(self) -> bool:
+        """连上的 Vivado 明确回答了归属,但不是本次 spawn 的那个。"""
+        return (
+            self._reported_token is not None
+            and self._spawn_token not in self._reported_token.split()
+        )
+
+    async def _hand_over_to_foreign(self, port: int) -> str:
+        """端口上是别人的 Vivado:关掉自己多余的那个,改按 attach 处理。
+
+        用户的 GUI 正忙时握手探测会超时,于是走了 spawn;新 Vivado 绑不上端口,
+        这里连到的是空闲下来的用户 GUI。当成自己的话,stop 会把它退出。
+        """
+        logger.warning(
+            "会话 '%s' 端口 %d 上是另一个 Vivado (pid=%s),关闭本次多启动的实例",
+            self.session_id, port, self._vivado_pid,
+        )
+        await self._cleanup_failed_spawn()
+        # 只回收本次 spawn 的空目录。必须在标记 attach 之前,attach 时什么都不删。
+        self._cleanup_session_files(expected_stop=False)
+        # 从这里起 stop 只断开连接,不再退出对方。
+        self._attached_external = True
+        self._proc = None
+        self._launcher_pid = None
+        # 这两份日志属于已关掉的实例,不能当成现有 GUI 的日志。
+        self._startup_log_path = None
+        self._launcher_log_path = None
+        self._workdir_warning = ""
+        if self._port_preference == 0:
+            self._state = SessionState.ERROR
+            raise RuntimeError(
+                f"分配的端口 {port} 被另一个 Vivado 抢先占用,没有接管它,请重试。"
+            )
+        return (
+            f"GUI 会话就绪(attach 到现有 GUI):端口 {port}。"
+            "该端口已被另一个 Vivado 占用(刚才可能正忙,没有应答),"
+            "MCP 多启动的那个已关闭,改为接管现有 GUI。"
+            "stop_session 不会关闭这个 GUI;要独立实例请用 start_session(port=0)。"
+        )
+
     def _prepare_workdir(self) -> str:
         """准备本次 spawn 的工作目录,返回传给子进程的可执行文件路径。
 
@@ -869,7 +938,7 @@ class GuiSession(BaseSession):
         """查询真实 vivado pid 和 pwd,生成启动信息。查询失败不影响启动。"""
         if self._connected_port is None:
             return ""
-        pid, cwd, reason = await asyncio.to_thread(
+        pid, cwd, self._reported_token, reason = await asyncio.to_thread(
             _query_vivado_process, "127.0.0.1", self._connected_port, _PROC_QUERY_TIMEOUT
         )
         self._vivado_pid = pid
@@ -1022,7 +1091,7 @@ class GuiSession(BaseSession):
             if self._closing or self._writer is None:
                 raise RuntimeError(f"会话 '{self.session_id}' 正在关闭，拒绝执行新命令。")
             if self._inflight_task is not None and not self._inflight_task.done():
-                raise RuntimeError(
+                raise SessionBusyError(
                     f"会话 '{self.session_id}' 的上一条命令仍在执行。"
                     "请稍后重试；不会向同一 Vivado 会话并发发送新命令。"
                     + self._dialog_note()
@@ -1358,12 +1427,21 @@ class GuiSession(BaseSession):
         resp_hdr = await self._reader.readexactly(4)
 
         resp_len = int.from_bytes(resp_hdr, "big")
-        if resp_len < 0 or resp_len > _MAX_RESPONSE_BYTES:
+        self._response_phase = "body"
+        if resp_len > _MAX_RESPONSE_BYTES:
+            # 必须把这一帧读完再报错。留在流上的话,下一条命令会把它当成长度头,
+            # 之后每条命令都失败,只能重开会话。
+            remaining = resp_len
+            while remaining:
+                chunk = await self._reader.read(min(remaining, 1 << 20))
+                if not chunk:
+                    raise asyncio.IncompleteReadError(b"", remaining)
+                remaining -= len(chunk)
             raise RuntimeError(
-                f"非法响应长度 {resp_len}（限 {_MAX_RESPONSE_BYTES} 字节以内）。"
+                f"命令已执行完,但输出有 {resp_len} 字节,超过 {_MAX_RESPONSE_BYTES} 字节"
+                "上限,已丢弃。请用 -file 选项写入文件,或缩小查询范围。"
             )
 
-        self._response_phase = "body"
         resp_body = await self._reader.readexactly(resp_len)
         try:
             obj = json.loads(resp_body.decode("utf-8"))
@@ -1453,6 +1531,8 @@ class GuiSession(BaseSession):
 
         # 步骤 1:尝试优雅退出 —— 发 Tcl `exit`,Vivado 自己清 pid/journal
         # attach 模式 OR probe-then-attach 命中外部 GUI 时,都是用户的 Vivado,不主动 exit
+        # spawn 后没查到对方身份时也不发:端口上可能是用户的 GUI,步骤 3 会按 pid 结束自己的进程
+        owner_unknown = self._proc is not None and self._vivado_pid is None
         inflight = self._inflight_task
         if inflight is None or inflight.done():
             # 没有在途 reader 时才获取 execute 的锁并执行裸协议退出；活跃命令
@@ -1460,6 +1540,7 @@ class GuiSession(BaseSession):
             async with self._lock:
                 if (
                     was_alive
+                    and not owner_unknown
                     and not self._attach_only
                     and not self._attached_external
                     and self._writer is not None

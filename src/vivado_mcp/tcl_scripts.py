@@ -130,10 +130,17 @@ if {$__p ne ""} { catch { puts "VMCP_CURPROJ_DIR:[get_property DIRECTORY [curren
 
 # 真实 vivado.exe 的 pid 和工作目录。spawn 拿到的是外层 cmd(vivado.bat),
 # 只有 Tcl 里的 [pid] 才是 vivado.exe。走一次性短连接,不碰会话主连接。
-# 输出:VMCP_PROC_PID:<pid> / VMCP_PROC_CWD:<pwd>
+# VMCP_PROC_SPAWN 回答"是哪次 spawn 启动的":环境变量在进程一启动就有,全局变量由
+# -source 的临时脚本设置,任一对上即可。用户自己开的 Vivado 两个都没有,输出为空。
+# 输出:VMCP_PROC_PID:<pid> / VMCP_PROC_CWD:<pwd> / VMCP_PROC_SPAWN:<标记,可为空>
 QUERY_VIVADO_PROCESS = """\
 puts "VMCP_PROC_PID:[pid]"
 puts "VMCP_PROC_CWD:[pwd]"
+set __spawn [list]
+foreach __v {::env(VMCP_SPAWN_TOKEN) ::VMCP_SPAWN_TOKEN} {
+    if {[info exists $__v]} { lappend __spawn [set $__v] }
+}
+puts "VMCP_PROC_SPAWN:[join $__spawn { }]"
 """
 
 # --------------------------------------------------------------------------- #

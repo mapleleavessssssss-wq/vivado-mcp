@@ -11,13 +11,15 @@ import re
 import sys
 import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 # --------------------------------------------------------------------------- #
 #  常量 & 正则
 # --------------------------------------------------------------------------- #
 
-# Vivado 提示符正则
-_VIVADO_PROMPT_RE = re.compile(r"^Vivado%?\s*", re.MULTILINE)
+# Vivado 提示符正则。必须带 %:"Vivado Synthesis Defaults"、"Vivado v2019.1" 是正常输出。
+# 每个提示符只带走后面一个空格,再往后的缩进属于输出内容;只有提示符的行整行去掉。
+_VIVADO_PROMPT_RE = re.compile(r"^(?:Vivado% ?)+\n?", re.MULTILINE)
 # ANSI 转义序列
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 # Vivado 标识符白名单：字母、数字、下划线、点、冒号、连字符
@@ -223,3 +225,19 @@ def to_tcl_path(windows_path: str) -> str:
     """
     normalized = windows_path.replace("\\", "/")
     return tcl_quote(normalized)
+
+
+def to_tcl_script_path(path: Path) -> str:
+    """把路径写成带引号的 Tcl 字符串，用于**写进脚本文件**让 Vivado 读取。
+
+    通过会话发送的命令固定按 UTF-8 解码，用 ``to_tcl_path`` 即可；脚本文件不同，
+    Windows 上 Vivado 按系统编码读，直接写中文路径会变成乱码而找不到文件，
+    所以非 ASCII 字符写成 ``\\uXXXX``（每个 UTF-16 单元一个）。Linux 的文件名就是字节，
+    原样写入在任何系统编码下都能还原，不转换。
+    """
+    quoted = tcl_quote(path.as_posix())
+    if sys.platform != "win32":
+        return quoted
+    units = quoted.encode("utf-16-be", "surrogatepass")
+    codes = (int.from_bytes(units[i : i + 2], "big") for i in range(0, len(units), 2))
+    return "".join(chr(code) if code < 0x80 else f"\\u{code:04x}" for code in codes)

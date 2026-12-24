@@ -24,6 +24,7 @@ from vivado_mcp.tcl_scripts import (
     POLL_RUN_STATUS,
     QUERY_FILESET_OVERRIDES,
 )
+from vivado_mcp.vivado.base_session import SessionBusyError
 from vivado_mcp.vivado.tcl_utils import to_tcl_path, validate_identifier
 
 logger = logging.getLogger(__name__)
@@ -31,9 +32,30 @@ logger = logging.getLogger(__name__)
 # 轮询间隔（秒）。综合/实现任务通常以分钟计，2 秒足够快响应完成事件
 _POLL_INTERVAL_SEC = 2.0
 
+# 状态查询连续报 Tcl 错(工程被关、run 被删)达到这个次数就停止等待
+_MAX_POLL_TCL_ERRORS = 3
+
 # --------------------------------------------------------------------------- #
 #  内部辅助：综合 / 实现 / bitstream 共享的轮询逻辑(单一来源,勿复制)
 # --------------------------------------------------------------------------- #
+
+def _progress_hint(session, run_name: str) -> str:
+    """放弃等待时附上的说明:run 没有被停止,怎么接着看。"""
+    return (
+        f"run '{run_name}' 没有被停止,可能仍在运行,请勿重复启动。\n"
+        f"继续查看: get_run_progress(run_name='{run_name}', "
+        f"session_id='{session.session_id}')"
+    )
+
+
+def _launch_timeout_text(session, run_name: str, label: str, error: Exception) -> str:
+    """启动命令超时的说明。命令还在 Vivado 里跑,不能说成启动失败。"""
+    return (
+        f"[ERROR] 启动{label}的命令超时未返回,仍在 Vivado 中执行"
+        f"(IP 较多时提交 run 会比较久): {error}\n"
+        f"{_progress_hint(session, run_name)}"
+    )
+
 
 async def _poll_run_until_done(
     session,
@@ -46,25 +68,52 @@ async def _poll_run_until_done(
     Tcl 片段在 tcl_scripts.POLL_RUN_STATUS(单一定义);本 helper 是
     _launch_and_wait 和 generate_bitstream 的共用轮询循环。
 
+    run 在独立进程里跑,一次查询没得到应答不代表它停了。Vivado 单线程,用户在 GUI 里
+    打开大设计就能让查询超时,之后的查询又会因"上一条命令仍在执行"被会话拒绝。
+    这两种情况都继续等,直到总超时。会话断开等其他异常立即上抛。
+
     Returns:
         ``(outcome, final_status, final_progress, final_elapsed)``,
         outcome ∈ {"done", "timeout"}。outcome=="done" 时已上报 100% 进度。
+        超时前最后一次查询没得到应答时,final_status 会注明状态不是最新的。
 
     Raises:
-        轮询 execute 抛出的异常原样上抛,由调用方格式化错误消息。
+        RuntimeError: 状态查询连续 ``_MAX_POLL_TCL_ERRORS`` 次报 Tcl 错。
+        其余 execute 异常原样上抛,由调用方格式化错误消息。
     """
     deadline = time.time() + timeout_sec
     final_status = "UNKNOWN"
     final_progress = "0%"
     final_elapsed = ""
     last_progress_int = 0
+    tcl_errors = 0
+    no_reply = ""
 
     await ctx.report_progress(progress=0, total=100)
 
     while time.time() < deadline:
-        poll = await session.execute(
-            POLL_RUN_STATUS.format(run_name=run_name), timeout=15.0
-        )
+        try:
+            poll = await session.execute(
+                POLL_RUN_STATUS.format(run_name=run_name), timeout=15.0
+            )
+        # Python 3.10 的 asyncio.TimeoutError 与内置 TimeoutError 是不同类型。
+        except (asyncio.TimeoutError, TimeoutError, SessionBusyError) as e:
+            logger.warning("查询 run '%s' 状态未得到应答,继续等待: %s", run_name, e)
+            no_reply = str(e).split("\n", 1)[0]
+            await asyncio.sleep(_POLL_INTERVAL_SEC)
+            continue
+        no_reply = ""
+
+        if poll.is_error:
+            tcl_errors += 1
+            if tcl_errors >= _MAX_POLL_TCL_ERRORS:
+                raise RuntimeError(
+                    f"查询 run '{run_name}' 连续 {tcl_errors} 次报错"
+                    f"(工程可能已关闭): {poll.output[:200]}"
+                )
+            await asyncio.sleep(_POLL_INTERVAL_SEC)
+            continue
+        tcl_errors = 0
 
         line = next(
             (ln for ln in poll.output.splitlines() if ln.startswith("VMCP_POLL|")),
@@ -94,6 +143,8 @@ async def _poll_run_until_done(
 
         await asyncio.sleep(_POLL_INTERVAL_SEC)
     else:
+        if no_reply:
+            final_status += f"(不是最新状态,最近一次查询无应答: {no_reply})"
         return ("timeout", final_status, final_progress, final_elapsed)
 
     await ctx.report_progress(progress=100, total=100)
@@ -172,6 +223,8 @@ async def _launch_and_wait(
         )
         if launch_result.is_error:
             return f"[ERROR] 启动 {label} 失败:\n{launch_result.output}"
+    except (asyncio.TimeoutError, TimeoutError) as e:
+        return _launch_timeout_text(session, run_name, label, e)
     except Exception as e:
         return f"[ERROR] 启动 {label} 失败: {e}"
 
@@ -219,9 +272,13 @@ async def _launch_and_wait(
             await _poll_run_until_done(session, run_name, timeout_sec, ctx)
         )
     except Exception as e:
-        return f"[ERROR] 轮询 {label} 状态失败: {e}"
+        return f"[ERROR] 轮询 {label} 状态失败: {e}\n{_progress_hint(session, run_name)}"
     if outcome == "timeout":
-        return f"[ERROR] {label}超时（{timeout_minutes} 分钟），最后状态: {final_status}"
+        return (
+            f"[ERROR] 等待{label}超时（{timeout_minutes} 分钟），"
+            f"最后状态: {final_status}，进度: {final_progress}\n"
+            f"{_progress_hint(session, run_name)}"
+        )
 
     # ------------------- 3. B4 修复：自动 open_run -------------------
     # 综合/实现完成后自动打开设计，让紧随其后的 report_* / report_io 能工作。
@@ -475,6 +532,8 @@ async def generate_bitstream(
         )
         if launch_result.is_error:
             return f"[ERROR] 启动比特流生成失败:\n{launch_result.output}"
+    except (asyncio.TimeoutError, TimeoutError) as e:
+        return _launch_timeout_text(session, impl_run, "比特流生成", e)
     except Exception as e:
         return f"[ERROR] 启动比特流生成失败: {e}"
 
@@ -484,18 +543,19 @@ async def generate_bitstream(
             await _poll_run_until_done(session, impl_run, timeout_sec, ctx)
         )
     except Exception as e:
-        return f"[ERROR] 轮询比特流状态失败: {e}"
+        return f"[ERROR] 轮询比特流状态失败: {e}\n{_progress_hint(session, impl_run)}"
     if outcome == "timeout":
         return (
-            f"[ERROR] 生成比特流超时({timeout_minutes} 分钟)。"
-            f"最后状态: {final_status},进度: {final_progress}"
+            f"[ERROR] 等待比特流生成超时({timeout_minutes} 分钟)。"
+            f"最后状态: {final_status},进度: {final_progress}\n"
+            f"{_progress_hint(session, impl_run)}"
         )
 
     if "ERROR" in final_status.upper():
         return (
             f"[ERROR] 生成比特流失败。\n状态: {final_status}\n"
             f"进度: {final_progress}\n耗时: {final_elapsed}\n"
-            "建议:运行 get_critical_warnings impl_1 查看详情。"
+            f"建议:运行 get_critical_warnings {impl_run} 查看详情。"
         )
 
     # 查比特流输出目录
