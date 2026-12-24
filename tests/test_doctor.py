@@ -191,6 +191,35 @@ def test_fix_refuses_invalid_existing_entries(monkeypatch, tmp_path):
     assert claude.read_text(encoding="utf-8") == original
 
 
+@pytest.mark.skipif(doctor.tomllib is None, reason="Python 环境没有结构化 TOML 解析器")
+@pytest.mark.parametrize(
+    ("check_id", "blocked"),
+    [("mcp_claude_code", ".claude.json"), ("mcp_codex", "config.toml")],
+)
+def test_inaccessible_client_config_does_not_abort_doctor(
+    monkeypatch, tmp_path, check_id, blocked
+):
+    """实机遇到过 ~/.codex 是不受信任的装入点（WinError 448），doctor 整个退出。"""
+    exe, _ = _fake_vivado(tmp_path)
+    _patch_runtime(monkeypatch, tmp_path, probe=False)
+    real_is_file = Path.is_file
+
+    def is_file(self, *args, **kwargs):
+        if self.name == blocked:
+            raise OSError("untrusted mount point")
+        return real_is_file(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_file", is_file)
+
+    report = doctor.run_doctor(str(exe), fix=True, home=tmp_path / "home")
+    checks = {item.id: item for item in report.checks}
+
+    assert len(checks) == 7
+    assert checks[check_id].status == "critical"
+    assert "untrusted mount point" in checks[check_id].message
+    assert check_id not in {item.id for item in report.fixes}
+
+
 def test_default_run_is_strictly_read_only(monkeypatch, tmp_path):
     exe, init_tcl = _fake_vivado(tmp_path)
     _patch_runtime(monkeypatch, tmp_path, probe=False)

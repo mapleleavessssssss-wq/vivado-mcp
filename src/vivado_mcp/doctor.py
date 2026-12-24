@@ -136,9 +136,25 @@ def _valid_server_entry(entry: object) -> bool:
     return args in (["-m", "vivado_mcp"], ["-m", "vivado_mcp", "serve"])
 
 
+def _inaccessible_config(check_id: str, client: str, path: Path) -> DoctorCheck | None:
+    """配置路径无法访问时返回诊断项，能访问（包括不存在）时返回 ``None``。
+
+    ``Path.is_file()`` 只吞“不存在”类错误；权限不足、Windows 不受信任的装入点等
+    会直接抛 OSError，不能让一项配置中断整份诊断。
+    """
+    try:
+        path.is_file()
+    except OSError as exc:
+        return _check(check_id, "critical", f"{client} 配置无法访问：{exc}", path=str(path))
+    return None
+
+
 def _check_claude_config(path: Path) -> DoctorCheck:
     check_id = "mcp_claude_code"
     action = f"在 {path} 的 mcpServers 中添加 vivado-mcp stdio 配置"
+    inaccessible = _inaccessible_config(check_id, "Claude Code", path)
+    if inaccessible is not None:
+        return inaccessible
     if not path.is_file():
         return _check(
             check_id,
@@ -219,6 +235,9 @@ def _check_codex_config(path: Path) -> DoctorCheck:
             proposed_action="使用 Python 3.11+ 运行 doctor",
             path=str(path),
         )
+    inaccessible = _inaccessible_config(check_id, "Codex", path)
+    if inaccessible is not None:
+        return inaccessible
     if not path.is_file():
         return _check(
             check_id,
