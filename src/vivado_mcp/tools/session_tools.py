@@ -7,6 +7,7 @@ import sys
 
 from mcp.server.mcpserver import Context
 
+from vivado_mcp import update_check
 from vivado_mcp.server import _get_manager, mcp
 
 logger = logging.getLogger(__name__)
@@ -177,6 +178,7 @@ async def start_session(
             f"--- 启动信息 ---\n{banner}"
             f"{ascii_warn}"
             f"{curdir_warn}"
+            f"{update_check.session_notice()}"
         )
     except ValueError as e:
         return f"[ERROR] {e}"

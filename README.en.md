@@ -184,13 +184,15 @@ The dedicated tools change the following:
 | Programming the board | Only the FPGA is written. The design is lost at power-off, and flash memory isn't touched |
 | Closing a session | Only a Vivado started by the assistant is closed. One that you opened yourself stays open |
 
-**Your data:** vivado-mcp makes no internet connections and collects no usage data. It only talks to Vivado on your computer. However, everything the tools return (logs, reports, paths, code excerpts) goes to your AI assistant, which sends it to the model service behind it. If a project is confidential, first check that the AI service you use is acceptable.
+**Your data:** vivado-mcp collects no usage data and only talks to Vivado on your computer. The one time it goes online is at startup, when it asks GitHub for the latest version number. It sends nothing about your projects, version or system. To stay offline, set the environment variable `VIVADO_MCP_UPDATE_CHECK` to `0`. Separately, everything the tools return (logs, reports, paths, code excerpts) goes to your AI assistant, which sends it to the model service behind it. If a project is confidential, first check that the AI service you use is acceptable.
 
 **Shared computers:** while the Vivado GUI is open, it listens on local port 9999 without a password. Other computers can't connect, but other users on the same machine can, and they can run commands as you. On a shared server, use `tcl` mode and run `vivado-mcp uninstall`.
 
 ## Upgrading and uninstalling
 
-After upgrading, restart Vivado and your AI assistant:
+When a new version is out, the assistant tells you after opening Vivado, and `vivado-mcp doctor` shows it too, with the update command for the way you installed it. It never updates by itself. If GitHub can't be reached, everything else still works.
+
+If you installed with pip, run these two commands, then restart Vivado and your AI assistant:
 
 ```bash
 python -m pip install -U vivado-mcp

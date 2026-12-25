@@ -19,7 +19,7 @@ from dataclasses import dataclass
 
 from mcp.server import MCPServer
 
-from vivado_mcp import __version__
+from vivado_mcp import __version__, update_check
 from vivado_mcp import prompts as _prompts
 from vivado_mcp.config import find_vivado
 from vivado_mcp.vivado.session import VivadoSession
@@ -106,6 +106,7 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
         logger.warning("工具仍可使用，但需要在 start_session 时手动指定路径。")
         vivado_path = ""
 
+    update_check.start()
     manager = SessionManager(vivado_path=vivado_path)
     _manager_ref = manager
     with _close_on_sigterm(manager):

@@ -1,12 +1,16 @@
 """测试 fixtures：mock Vivado 进程、会话管理器等。"""
 
 import logging
+import os
 import sys
 import tempfile
 
 import pytest
 
 from vivado_mcp.vivado.session_manager import SessionManager
+
+# 测试不联网,测试启动的子进程也会继承这个设置
+os.environ["VIVADO_MCP_UPDATE_CHECK"] = "0"
 
 
 def _init_tcl_without_std_channels() -> None:

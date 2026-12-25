@@ -23,7 +23,7 @@ except ModuleNotFoundError:  # Python 3.10：项目不强制引入额外 TOML �
     except ModuleNotFoundError:
         tomllib = None  # type: ignore[assignment]
 
-from vivado_mcp import __version__
+from vivado_mcp import __version__, update_check
 from vivado_mcp.config import (
     executable_from_setting,
     find_installed_vivado,
@@ -802,6 +802,23 @@ def _fix_init_tcl(init_tcl: Path, vivado_path: str, port: int) -> str:
     return f"{init_tcl}{note}。已经打开的 Vivado 要重启后才生效"
 
 
+def _with_update_result(check: DoctorCheck) -> DoctorCheck:
+    """补上有没有新版本。状态不变：版本旧不等于环境有问题，不能影响退出码。"""
+    latest = update_check.latest_version(wait=10.0)
+    if latest is None:
+        note, action = "没能连上 GitHub，不知道有没有新版本。", None
+    elif update_check.is_newer(latest):
+        note, action = f"有新版本 {latest}。", update_check.upgrade_steps()
+    else:
+        note, action = "已经是最新版本。", None
+    return replace(
+        check,
+        message=f"{__version__}，{note}",
+        proposed_action=action,
+        evidence={**check.evidence, "latest_version": latest},
+    )
+
+
 def run_doctor(
     vivado_path: str | None = None,
     port: int | None = None,
@@ -818,6 +835,7 @@ def run_doctor(
         _require_valid_port(port)
     if client not in {"all", "claude-code", "codex"}:
         raise ValueError("client 必须是 all、claude-code 或 codex")
+    update_check.start()  # 先在后台查，等其他项目检查完再取结果
     user_home = home if home is not None else Path.home()
     checks, resolved_vivado, used_port = _collect_checks(vivado_path, port, user_home)
     fixes: list[FixResult] = []
@@ -863,6 +881,10 @@ def run_doctor(
 
         checks, _, _ = _collect_checks(vivado_path, used_port, user_home)
 
+    if update_check.enabled():
+        checks = [
+            _with_update_result(item) if item.id == "package_version" else item for item in checks
+        ]
     overall_status, exit_code = _overall(checks)
     if any(item.status == "failed" for item in fixes):
         overall_status, exit_code = "critical", 2
@@ -901,6 +923,12 @@ def format_report(report: DoctorReport, *, as_json: bool = False) -> str:
         return json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
     lines = [f"vivado-mcp {report.package_version} 自检 Self-check"]
     for item in report.checks:
+        if "latest_version" in item.evidence:
+            label = "[更新 UPDATE]" if item.proposed_action else _LABELS[item.status]
+            lines.append(f"{label} {_TITLES[item.id]}：{item.message}")
+            if item.proposed_action:
+                lines.append(f"    怎么更新 Update：{item.proposed_action}")
+            continue
         if item.status == "ok" and item.id in _QUIET_WHEN_OK:
             continue
         lines.append(f"{_LABELS[item.status]} {_TITLES[item.id]}：{item.message}")

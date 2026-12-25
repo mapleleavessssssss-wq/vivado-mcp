@@ -21,7 +21,9 @@ async def test_offline_diagnostics_over_stdio(tmp_path):
         command=sys.executable,
         args=["-m", "vivado_mcp"],
         cwd=str(tmp_path),
-        env={"PYTHONPATH": str(ROOT / "src"), "PYTHONUTF8": "1"},
+        env={
+            "PYTHONPATH": str(ROOT / "src"), "PYTHONUTF8": "1", "VIVADO_MCP_UPDATE_CHECK": "0",
+        },
     )
     async with stdio_client(params) as streams:
         async with ClientSession(
