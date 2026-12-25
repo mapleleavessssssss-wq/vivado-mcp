@@ -289,22 +289,27 @@ def real_kernels(tmp_path):
     if not sim_process.SUPPORTED:
         pytest.skip("只支持 Windows 和 Linux")
     windows = sys.platform == "win32"
-    source = shutil.which("ping" if windows else "sleep")
-    args = ["-n", "60", "127.0.0.1"] if windows else ["60"]
+    # 不能用 sleep:Ubuntu 26.04 的 sleep 按程序名决定做什么,改名后马上退出
+    source = shutil.which("ping" if windows else "bash")
+    args = ["-n", "60", "127.0.0.1"] if windows else ["-c", "read -r _; :"]
     started = []
     for name in ("a", "b"):
         exe = tmp_path / "有 空格" / "xsim.dir" / name / sim_process._KERNEL
         exe.parent.mkdir(parents=True)
         shutil.copy(source, exe)
-        started.append(subprocess.Popen([str(exe), *args], stdout=subprocess.DEVNULL))
+        # stdin 一直不关,read 就一直等
+        started.append(subprocess.Popen(
+            [str(exe), *args], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL))
     yield started
     for proc in started:
         proc.kill()
         proc.wait()
+        proc.stdin.close()
 
 
 def test_ends_only_the_chosen_process(real_kernels):
     first, second = real_kernels
+    assert first.poll() is None and second.poll() is None
     mine = {p.pid: p for p in list_sims() if p.pid in (first.pid, second.pid)}
     assert set(mine) == {first.pid, second.pid}
     target = mine[first.pid]
