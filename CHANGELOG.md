@@ -27,6 +27,8 @@
 
 ### 修复
 
+- VHDL 用 `severity failure` 正常结束仿真(例如消息是 `End of simulation`)时,仿真诊断不再当成错误。
+  之前已经出现的错误照样会报。消息看不出意图时仍按错误处理,并说明怎么写才不会混淆。
 - `simulation_bringup` Prompt 不再建议仿真卡住时运行 `close_sim -force`:这时 Vivado 不接受新命令,照做没有用。
 - `doctor` 和 `install` 只在 `Vivado_init.tcl` 里有其他产品会执行的代码时才提醒。以前注释里提到 SynthPilot
   也会报“可能抢占同一个端口”。

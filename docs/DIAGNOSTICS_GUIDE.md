@@ -113,6 +113,14 @@ get_run_progress(run_name="sim_1", stop_sim="45684-e0ee5beb")
 
 只读源码，不运行。看不到定义的 task、宏和 include 文件会写明没有判断。VHDL 只查自动检查和结束语句。有自动检查也不等于检查得够，所以它从不说“测试通过”。
 
+VHDL 常用 `severity failure` 结束仿真，日志里和真的出错写法一样。消息写明是正常结束时，例如下面这句，不会当成错误：
+
+```vhdl
+assert false report "End of simulation" severity failure;
+```
+
+没有写消息，或者看不出意思时，会先按错误处理并提醒你。使用 VHDL-2008 时，也可以改用 `std.env.finish`。
+
 ## 波形：在 VCD 里查找
 
 `query_waveform` 读取本地的 VCD 文件，不需要 Vivado。它不能读取 WDB 或 FST。

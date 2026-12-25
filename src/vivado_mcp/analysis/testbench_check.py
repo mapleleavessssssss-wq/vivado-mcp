@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple
 
+from vivado_mcp.analysis.sim_log_parser import is_normal_end
 from vivado_mcp.analysis.verilog_quick_check import _STRING_OR_COMMENT_RE
 
 MAX_FILE_BYTES = 1_000_000
@@ -1158,8 +1159,8 @@ class _VhdlSource:
             inside_if = self._inside_if(m.start())
             if _TIMEOUT_WORD.search(message):
                 report.side_checks.append(hit(m.start(), what))
-            elif inside_if and not (severity == "failure" and _VHDL_DONE.search(message)
-                                    and not _FAIL_WORD.search(message)):
+            elif inside_if and not (severity == "failure" and is_normal_end(
+                    " ".join(re.findall(r'"([^"]*)"', message)))):
                 report.checks.append(hit(m.start(), what))
             if severity == "failure":
                 target = report.finishes

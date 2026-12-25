@@ -2,6 +2,7 @@
 
 只认行首的 Error: / Fatal: / Failure: / ERROR: / FATAL_ERROR: 和 UVM_ERROR / UVM_FATAL,
 testbench 用 $display 打印在句子中间的不算。
+VHDL 常用 severity failure 结束仿真,日志里也是 Failure:,消息写明是正常结束时不算错误。
 没有找到错误不等于测试通过:testbench 可能根本没有检查结果,所以从不说"通过"。
 """
 
@@ -37,6 +38,28 @@ _SELF_REPORT = re.compile(r"\b(?:pass(?:ed)?|fail(?:ed|ure)?)\b", re.I)
 _ENGINE_LOST = re.compile(
     r"^(?:Simulation engine not responding|The simulator has terminated in an unexpected manner)"
 )
+# 判断 severity failure 是不是用来结束仿真的。日志的格式和真的失败完全一样,只能看消息,
+# 所以必须写明"仿真/测试 + 结束",并且没有任何出错的字样
+_END_WORD = re.compile(
+    r"\b(?:end(?:ed|s)?|finish(?:ed|es)?|done|complete[ds]?|completion|success(?:ful(?:ly)?)?"
+    r"|succeeded|pass(?:ed|es)?|stop(?:ped|s)?|over)\b|结束|完成|完毕|成功|通过", re.I)
+_END_SUBJECT = re.compile(r"\b(?:sim|simulations?|tests?|test\s?bench|test\s?cases?|tb|stimul\w+)\b"
+                          r"|仿真|模拟|测试|激励", re.I)
+_ONLY_END = re.compile(
+    r"\W*(?:(?:all|ok|none|the|end|ended|finish|finished|done|completed?|success|passed|stop)\W*)+",
+    re.I)
+_NO_ERRORS = re.compile(
+    r"\b(?:0|no|zero|without(?:\s+any)?|not\s+an?)\s+(?:real\s+|actual\s+)?"
+    r"(?:errors?|fail(?:ed|ures?|s)?|mismatch(?:es)?)\b"
+    r"|\b(?:errors?|fail(?:ed|ures?|s)?|mismatch(?:es)?)\s*[:=]\s*0(?![\w.])"
+    r"|(?:没有|无|不是|(?<!\d)0\s*个?)(?:任何|发现)?(?:错误|失败)", re.I)
+_TROUBLE = re.compile(
+    r"fail|mismatch|wrong|incorrect|\berr|error|fatal|time\s?out|timed\s+out|watch\s?dog|abort"
+    r"|invalid|illegal|unexpected|expected|\bbad\b|violat|crash|premature|overflow|underflow"
+    r"|missing|\blost\b|stuck|\bhang|\bhung\b|deadlock|never|\bnot\b|n't\b|cannot|unable"
+    r"|without|before|\bonly\b|should|must|\bearly\b"
+    r"|失败|错|不|未|没|无法|超时|看门狗|异常|提前|中止", re.I)
+_RATIO = re.compile(r"(\d+)\s*(?:/|(?:out\s+)?of)\s*(\d+)", re.I)
 # 错误正文可能换行,Time: 行最多往后找这么多行
 _CONTEXT_LINES = 3
 
@@ -63,6 +86,8 @@ class SimLogResult:
     messages: list[SimMessage] = field(default_factory=list)
     finish: str = ""
     self_reported: list[tuple[int, str]] = field(default_factory=list)
+    ended_by: str = ""  # 用来正常结束仿真的 severity failure 的消息
+    unclear_end: int = 0  # 可能也是用来结束仿真、但看不出来的 Failure 的行号
     engine_lost: int = 0  # 仿真程序中途退出的行号,0 表示没有
 
     @property
@@ -70,16 +95,45 @@ class SimLogResult:
         return sum(self.counts.values())
 
 
+def _reads_as_trouble(message: str) -> bool:
+    text = _NO_ERRORS.sub(" ", message.replace("_", " "))
+    return bool(_TROUBLE.search(text)) or any(a != b for a, b in _RATIO.findall(text))
+
+
+def is_normal_end(message: str) -> bool:
+    """severity failure 的消息有没有写明是正常结束仿真。拿不准时返回 False。"""
+    if _reads_as_trouble(message):
+        return False
+    text = message.replace("_", " ")
+    return bool(_ONLY_END.fullmatch(text)
+                or (_END_WORD.search(text) and _END_SUBJECT.search(text)))
+
+
+def _settle_failure(result: SimLogResult, failure: SimMessage, message: str) -> None:
+    """Failure 之后仿真马上停下时,判断它是不是用来正常结束仿真的。"""
+    if is_normal_end(message):
+        result.ended_by = " ".join(message.split())[:200]
+        result.counts -= Counter({failure.severity: 1})  # 减到 0 的会去掉
+        if failure in result.messages:
+            result.messages.remove(failure)
+    elif not _reads_as_trouble(message.replace("Assertion violation", "")):
+        result.unclear_end = failure.line
+
+
 def parse_sim_log(lines: Iterable[str]) -> SimLogResult:
     """逐行解析一份日志。"""
     result = SimLogResult()
     pending: SimMessage | None = None
+    body: list[str] = []  # pending 的完整消息,可能有几行
+    failure: SimMessage | None = None  # 上一行刚结束的 Failure
     for number, raw in enumerate(lines, 1):
         line = raw.rstrip("\r\n")
+        stopped_by, failure = failure, None
         if m := _ERROR.match(line):
             severity = m[1] or m[2]
             result.counts[severity] += 1
             pending = SimMessage(severity, m[3].strip(), number)
+            body = [m[3]]
             if len(result.messages) < _MAX_MESSAGES:
                 result.messages.append(pending)
             continue
@@ -89,13 +143,18 @@ def parse_sim_log(lines: Iterable[str]) -> SimLogResult:
                 pending.process = process[1]
             if file := _FILE.search(m[2]):
                 pending.location = file[1] + (f":{file[2]}" if file[2] else "")
+            failure = pending if pending.severity == "Failure" else None
             pending = None
             continue
         if pending and number - pending.line >= _CONTEXT_LINES:
             pending = None
+        if pending:
+            body.append(line)
         if m := _FINISH.match(line):
             place = f", {m[3]} 第 {m[4]} 行" if m[3] else ""
             result.finish = f"${m[1].lower()}, {m[2]}{place}"
+            if stopped_by:
+                _settle_failure(result, stopped_by, "\n".join(body))
         elif _ENGINE_LOST.match(line):
             result.engine_lost = result.engine_lost or number
         elif line.startswith("Command failed:"):  # Vivado 的提示,不是 testbench 打印的
@@ -216,11 +275,18 @@ def format_sim_result(
         out.append(f"结束: {run.finish}" if run.finish else
                    "结束: 没有看到 $finish 或 $stop。可能只运行了设定的时间(默认 1000ns)就停下,"
                    "testbench 没有跑完。")
+    if run.ended_by:
+        out.append(f"  testbench 用 severity failure 结束仿真(消息: {run.ended_by}),"
+                   "这是正常结束,不算错误。")
     if run.self_reported:
         out.append("testbench 自己打印的结果(只供参考,不用来下结论):")
         out.extend(f"  第 {n} 行: {text}" for n, text in run.self_reported)
     if run.errors:
         out.append("结论: 仿真有错误,没有通过。先看第一个错误。")
+        if run.unclear_end and run.errors == 1:
+            out.append(f"  日志第 {run.unclear_end} 行的 severity failure 也可能只是用来结束仿真的,"
+                       "看不出来,先按错误处理。如果是,把消息写成 End of simulation,"
+                       "或者改用 std.env.finish(VHDL-2008),以后就不会混淆。")
     elif run.engine_lost:
         out.append("结论: 仿真没有跑完,这次的结果不能用。")
     else:

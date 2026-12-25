@@ -445,6 +445,7 @@ def test_vhdl_check_and_finish(check):
     ('if q /= 1 then report "bad" severity error; end if;', 1, 0),
     ('if q /= 1 then assert false report "mismatch" severity failure; end if;', 1, 0),
     ('if a = 1 then x := 1; end if; assert false severity failure;', 0, 1),
+    ('if n = 9 then report "Simulation done, not a failure" severity failure; end if;', 0, 1),
     ('assert false report "start" severity note;', 0, 0),
     ('report "value " & integer\'image(x);', 0, 0),
     ('-- assert q = 1;\nwait;', 0, 0),
