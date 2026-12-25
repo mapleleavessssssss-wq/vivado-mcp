@@ -1,89 +1,96 @@
-name: Bug 反馈
-description: 报告一个 vivado-mcp 的 bug
+name: Bug 反馈 / Bug report
+description: 报告一个 vivado-mcp 的 bug / Report a problem with vivado-mcp
 title: "[Bug] "
 labels: ["bug"]
 body:
   - type: markdown
     attributes:
       value: |
-        感谢反馈!请尽量补全下方信息,**带 Vivado 实机日志的 issue 修复速度通常 >5 倍**。
-        如果你在用 Code Agent (Claude Code / Codex 等),可以直接把这个模板贴给它,让它帮你填。
+        感谢反馈！请尽量填完整，尤其是环境报告和 Vivado 日志，有了它们才容易找到原因。
+        可以把这个模板贴给你的 AI 助手，让它帮你填。提交前请自己检查一遍。
+
+        Thank you! You can write in English. The environment report and the Vivado log help the most.
 
   - type: textarea
     id: doctor_report
     attributes:
-      label: 环境报告
+      label: 环境报告 / Environment report
       description: |
-        在终端运行 `vivado-mcp doctor --report`(0.3.29 起),把输出整段贴进来。
-        用户名、主机名和授权服务器地址已自动隐去;日志里可能还有工程路径,贴之前看一眼。
+        在终端运行 `vivado-mcp doctor --report`，把输出整段贴进来（需要 0.3.29 或更高版本）。找不到命令时用 `python -m vivado_mcp doctor --report`。
+        还是运行不了时，把看到的报错贴在这里，并填写下面的版本和操作系统。
+        用户名、主机名和授权服务器地址会自动隐去。日志里可能还有工程路径，贴之前请检查一遍。
+
+        Run `vivado-mcp doctor --report` and paste the output. If it doesn't run, paste the error and fill in the versions below. Check for project paths before you post.
+    validations:
+      required: true
 
   - type: input
     id: version
     attributes:
-      label: vivado-mcp 版本
-      description: 在终端跑 `vivado-mcp version` 拿到的输出。**不要凭印象填**(0.3.13 起这个命令才会返回正确版本)。
-      placeholder: "例如:0.3.13"
-    validations:
-      required: true
+      label: vivado-mcp 版本（选填） / vivado-mcp version (optional)
+      description: 环境报告里已经有，运行不了那条命令时再填。 / Only if you couldn't run the report.
+      placeholder: "0.3.30"
 
   - type: input
     id: vivado_version
     attributes:
-      label: Vivado 版本
-      placeholder: "例如:2019.1 / 2023.2"
-    validations:
-      required: true
+      label: Vivado 版本（选填） / Vivado version (optional)
+      description: 环境报告里已经有，运行不了那条命令时再填。 / Only if you couldn't run the report.
+      placeholder: "2019.1"
 
   - type: dropdown
     id: os
     attributes:
-      label: 操作系统
+      label: 操作系统（选填） / Operating system (optional)
+      description: 环境报告里已经有，运行不了那条命令时再填。 / Only if you couldn't run the report.
       options:
         - Windows 10
         - Windows 11
         - Linux (Ubuntu)
-        - Linux (其他发行版)
-        - macOS (不官方支持,仅记录)
-    validations:
-      required: true
+        - Linux（其他发行版 / other）
+        - macOS（不支持，仅作记录 / not supported）
 
   - type: dropdown
     id: session_mode
     attributes:
-      label: Session 模式
-      description: 你是怎么启动 Vivado 的?
+      label: 连接方式 / Connection mode
+      description: 你是怎么启动 Vivado 的？ / How was Vivado started?
       options:
-        - gui(默认,由 MCP 启动 Vivado 界面)
-        - tcl(无界面)
-        - attach(连接手动打开的 Vivado)
-        - 不确定 / 都试过
+        - gui（默认，由 AI 启动 Vivado 界面 / default, started by the assistant）
+        - tcl（无界面 / no GUI）
+        - attach（连接手动打开的 Vivado / opened by you）
+        - 不确定或都试过 / Not sure, or tried several
     validations:
       required: true
 
   - type: textarea
     id: reproduce
     attributes:
-      label: 复现步骤
-      description: 越具体越好。最理想是给一段最小可复现的 MCP 工具调用序列或 Tcl 命令。
+      label: 复现步骤 / Steps to reproduce
+      description: |
+        越具体越好。最好写出你对 AI 说了什么，以及 AI 依次调用了哪些工具或 Tcl 命令。
+        What did you ask, and which tools or Tcl commands did the assistant run?
       placeholder: |
-        1. start_session 启动项目 X
+        1. 用 start_session 启动 Vivado，打开工程 X
         2. 调用 run_synthesis
         3. 调用 get_critical_warnings
-        4. 报错:...
+        4. 报错：……
     validations:
       required: true
 
   - type: textarea
     id: expected
     attributes:
-      label: 期望行为
-      placeholder: 应该返回 ... / 应该完成 ...
+      label: 期望行为 / Expected behavior
+      placeholder: 应该返回…… / It should…
 
   - type: textarea
     id: actual
     attributes:
-      label: 实际行为(贴日志/报错)
-      description: 完整错误堆栈或 Vivado 日志片段。多行日志请用代码块包裹。
+      label: 实际行为（贴日志或报错） / Actual behavior (log or error)
+      description: |
+        请贴完整的报错或 Vivado 日志片段。这里会自动按代码显示，不需要加 ```。
+        Paste the full error or the relevant part of the Vivado log. No code fences needed.
       render: shell
     validations:
       required: true
@@ -91,8 +98,7 @@ body:
   - type: textarea
     id: extra
     attributes:
-      label: 补充信息(可选)
+      label: 补充信息（选填） / Anything else (optional)
       description: |
-        - 是否能稳定复现?
-        - 之前哪个版本能用?
-        - 是否走了 critical_warnings / xdc / timing 哪条路径?
+        是否能稳定复现？之前哪个版本能用？换一种连接方式（gui、tcl、attach）还会出错吗？
+        Does it happen every time? Did an earlier version work? Does another connection mode fail too?

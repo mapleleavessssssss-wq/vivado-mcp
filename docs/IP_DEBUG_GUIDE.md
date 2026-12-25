@@ -1,6 +1,6 @@
 # IP 调试实践手册
 
-> 基于 PCIe GT 引脚映射调试经验编写。涵盖 `inspect_ip_params`、`compare_xci` 两个新工具的实战用法，以及与现有诊断工具的组合工作流。
+> 根据一次 PCIe GT 引脚映射问题的排查过程整理，介绍怎样用 `inspect_ip_params` 和 `compare_xci` 查 IP 配置问题，以及怎样和其他检查工具配合。示例中的 `xdma_0` 请换成你自己的 IP 名称。
 
 ---
 
@@ -33,7 +33,7 @@ inspect_ip_params(ip_name="xdma_0", filter_keyword="lane") # 只看 Lane 相关
 
 ### `compare_xci` — 对比两个 XCI 配置文件
 
-**原理**：XCI 文件是 XML 格式，包含 IP 的所有 `spirit:configurableElementValue` 参数。工具直接解析 XML 并逐参数对比。
+**原理**：XCI 文件保存 IP 的全部参数，旧版 Vivado 写成 XML，新版写成 JSON。工具直接读取并逐参数对比，两种格式之间也可以比较。
 
 **前置条件**：无需 Vivado 会话，只需 XCI 文件路径可访问。
 
@@ -70,11 +70,11 @@ get_critical_warnings(run_name="impl_1")
 输出：
 ```
 !! 发现 16 条 CRITICAL WARNING !!
---- [Vivado 12-1411] GT_PIN_CONFLICT (16 条) ---
+--- [CRITICAL WARNING][Vivado 12-1411] GT_PIN_CONFLICT (16 条) ---
   受影响端口: rxp[0]~rxp[7], txp[0]~txp[7]
   约束文件: board_pins.xdc
   建议: GT端口PACKAGE_PIN约束与IP内部LOC冲突...
-  诊断: 运行 inspect_ip_params(filter_keyword='gt') 确认 IP 支持哪些 GT 参数
+  诊断: 运行 inspect_ip_params(ip_name='xdma_0', filter_keyword='gt') 确认 IP 支持哪些 GT 参数
 ```
 
 **步骤 2：查看 IP 的 GT 配置参数**
@@ -279,7 +279,7 @@ inspect_ip_params(ip_name="xdma_0", filter_keyword="clock")  # 时钟配置
    - Lane Reversal
    - GT Location
 
-3. inspect_ip_params(filter_keyword="loc")
+3. inspect_ip_params(ip_name="xdma_0", filter_keyword="loc")
    └─ 验证 GT Location 与新板卡 PCB 匹配
 
 4. 修改 XDC 适配新板卡引脚
@@ -317,9 +317,13 @@ disable_gt_loc:  有效，设为 true 后不生成 GT LOC 约束
 inspect_ip_params(ip_name="xdma_0", filter_keyword="gt_device")
 ```
 
-- 输出 `GTX` → 7-Series
-- 输出 `GTH` → 可能是 7-Series(Kintex-7) 或 UltraScale
-- 输出 `GTY` → UltraScale+
+GT 类型只能缩小范围，不能单独确定架构：
+
+- `GTP`、`GTX`：7 系列
+- `GTH`：7 系列（部分 Virtex-7）、UltraScale 或 UltraScale+
+- `GTY`：UltraScale 或 UltraScale+
+
+以器件型号为准：`xc7` 开头是 7 系列，`xcku`、`xcvu` 型号末尾带 `p`（例如 `xcku5p`）的是 UltraScale+。用 `get_project_info()` 可以查到型号。
 
 ---
 
@@ -327,14 +331,14 @@ inspect_ip_params(ip_name="xdma_0", filter_keyword="gt_device")
 
 | 问题 | 检查方法 | 关键参数 |
 |------|---------|---------|
-| Lane Width 不对 | `inspect_ip_params(filter='width')` | `PL_LINK_CAP_MAX_LINK_WIDTH` |
-| RefClk 频率错误 | `inspect_ip_params(filter='clk')` | `REF_CLK_FREQ`, `PCIE_REFCLK_FREQ` |
-| Lane 翻转不匹配 | `inspect_ip_params(filter='reversal')` | `PCIE_LANE_REVERSAL` |
-| GT 位置冲突 | `inspect_ip_params(filter='gt')` | `GT_CHANNEL_LOC`, `PCIE_GT_DEVICE` |
-| Link Speed 不达标 | `inspect_ip_params(filter='speed')` | `PL_LINK_CAP_MAX_LINK_SPEED` |
-| BAR 大小不对 | `inspect_ip_params(filter='bar')` | `PF0_BAR*_SCALE`, `PF0_BAR*_SIZE` |
-| DMA 通道配置 | `inspect_ip_params(filter='dma')` | `NUM_OF_DMA*` |
-| Device/Vendor ID | `inspect_ip_params(filter='device_id')` | `PF0_DEVICE_ID`, `PF0_VENDOR_ID` |
+| Lane Width 不对 | `inspect_ip_params(ip_name='xdma_0', filter_keyword='width')` | `PL_LINK_CAP_MAX_LINK_WIDTH` |
+| RefClk 频率错误 | `inspect_ip_params(ip_name='xdma_0', filter_keyword='clk')` | `REF_CLK_FREQ`, `PCIE_REFCLK_FREQ` |
+| Lane 翻转不匹配 | `inspect_ip_params(ip_name='xdma_0', filter_keyword='reversal')` | `PCIE_LANE_REVERSAL` |
+| GT 位置冲突 | `inspect_ip_params(ip_name='xdma_0', filter_keyword='gt')` | `GT_CHANNEL_LOC`, `PCIE_GT_DEVICE` |
+| Link Speed 不达标 | `inspect_ip_params(ip_name='xdma_0', filter_keyword='speed')` | `PL_LINK_CAP_MAX_LINK_SPEED` |
+| BAR 大小不对 | `inspect_ip_params(ip_name='xdma_0', filter_keyword='bar')` | `PF0_BAR*_SCALE`, `PF0_BAR*_SIZE` |
+| DMA 通道配置 | `inspect_ip_params(ip_name='xdma_0', filter_keyword='dma')` | `NUM_OF_DMA*` |
+| Device/Vendor ID | `inspect_ip_params(ip_name='xdma_0', filter_keyword='device_id')` | `PF0_DEVICE_ID`, `PF0_VENDOR_ID` |
 
 ---
 
@@ -390,8 +394,8 @@ run_tcl(command="get_files -of_objects [get_ips xdma_0] -filter {FILE_TYPE == XC
 
 | Warning ID | 推荐的 IP 调试动作 |
 |---|---|
-| `Vivado 12-1411` | `inspect_ip_params(filter='gt')` 查看 GT LOC，判断架构后选择修复方案 |
-| `Vivado 12-1790` | `inspect_ip_params(filter='loc')` 确认 IP 是否有 LOC 相关参数 |
-| `Vivado 12-4385` | `inspect_ip_params(filter='clock')` 检查时钟引脚配置 |
+| `Vivado 12-1411` | `inspect_ip_params(ip_name='xdma_0', filter_keyword='gt')` 查看 GT LOC，判断架构后选择修复方案 |
+| `Vivado 12-1790` | IP 用的是评估许可证，和引脚位置无关。正式使用前换成正式许可证 |
+| `Vivado 12-4385` | `inspect_ip_params(ip_name='xdma_0', filter_keyword='clock')` 检查时钟引脚配置 |
 | `DRC NSTD-1` | `get_io_report()` 查看哪些端口缺少 IOSTANDARD |
-| `DRC UCIO-1` | `get_io_report()` + `verify_io_placement()` 定位未约束的端口 |
+| `DRC UCIO-1` | `get_io_report()` + `verify_io_placement_tool()` 定位未约束的端口 |

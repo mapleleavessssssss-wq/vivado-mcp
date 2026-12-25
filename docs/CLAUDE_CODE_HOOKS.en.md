@@ -17,7 +17,10 @@ Hooks are commands that Claude Code runs automatically at certain moments. With 
 1. Put the content below into `.claude/settings.json` in your own project.
 2. Open the project in Claude Code. If it asks whether you trust the hooks in the project, choose to trust them.
 
-The code for the checks is installed with `pip install vivado-mcp`, so no extra scripts are needed. The check results are in Chinese.
+The code for the checks is installed with `pip install vivado-mcp`, so no extra scripts are needed. The check results are in Chinese. Two things to confirm:
+
+- The `python` in the commands must be the one that has vivado-mcp installed. If you used a virtual environment, replace it with the full path.
+- The MCP server must be named `vivado` (the name that `doctor --fix` uses), or `bitstream-guard` has no effect. It only covers the `generate_bitstream` tool. It doesn't ask when the assistant generates a bitstream through `run_tcl`.
 
 <details>
 <summary>Show the full settings.json</summary>

@@ -20,7 +20,7 @@ pip install -e ".[dev]"
 
 ## 代码风格
 
-- 使用 [ruff](https://docs.astral.sh/ruff/) 进行代码检查和格式化
+- 用 [ruff](https://docs.astral.sh/ruff/) 检查代码
 - 行宽限制 100 字符
 - 源码注释和 docstring 使用中文
 - 遵循 PEP 8 命名规范
@@ -54,6 +54,12 @@ pytest
 pytest tests/test_tcl_utils.py -v
 ```
 
+## 文档
+
+- 改了用户能看到的行为，要同时更新 README、`docs/` 和 `CHANGELOG.md` 的 `[Unreleased]`
+- 有英文版的页面（文件名以 `.en.md` 结尾）要和中文版一起改。两边的章节、表格行数和代码块数量必须相同，`tests/test_docs_sync.py` 会检查
+- 新增工具前，先确认一行 Tcl 做不到。工具越多，占用的 AI 上下文越多
+
 ## PR 流程
 
 1. Fork 本仓库
@@ -64,4 +70,4 @@ pytest tests/test_tcl_utils.py -v
 
 ## 安全相关
 
-如果发现安全漏洞，请通过 Issue 私密报告，不要在公开 Issue 中公布细节。
+请不要在公开的 Issue 里写漏洞细节。先开一个 Issue，只说明想私下报告安全问题，维护者会给出私下联系的方式。

@@ -17,7 +17,10 @@ Hook 是 Claude Code 在特定时刻自动运行的命令。配置以后，保�
 1. 把下面的内容写入你自己项目的 `.claude/settings.json`。
 2. 用 Claude Code 打开这个项目。如果询问是否信任项目里的 Hook，选择信任。
 
-用到的检查代码已经随 `pip install vivado-mcp` 装好，不需要额外的脚本。
+用到的检查代码已经随 `pip install vivado-mcp` 装好，不需要额外的脚本。有两点要确认：
+
+- 命令里的 `python` 必须是装了 vivado-mcp 的那个。装在虚拟环境里时，请换成它的完整路径。
+- MCP 服务的名称必须是 `vivado`（`doctor --fix` 写的就是这个名称），否则 `bitstream-guard` 不会生效。它只拦截 `generate_bitstream` 工具，AI 用 `run_tcl` 直接生成比特流时不会询问。
 
 <details>
 <summary>展开 settings.json 的完整内容</summary>
