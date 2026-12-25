@@ -33,7 +33,7 @@
 | `run_implementation` | 运行实现，即布局布线 |
 | `get_run_progress` | 查看进行到哪个阶段，以及日志的最后几行。日志超过 2 分钟没有更新时，会提示可能卡住了 |
 | `generate_bitstream` | 生成比特流，并返回 `.bit` 文件的完整路径。实现没有完成或发现严重警告时默认停止，确认没有风险后可以用 `force=True` 继续。时序不满足或结果已过期时照常生成，但会在开头说明 |
-| `program_device` | 通过 JTAG 把比特流下载到 FPGA，掉电后会丢失。链上有多个器件时，选型号与比特流一致的 FPGA。会沿用 Hardware Manager 里已有的连接。比特流旁边有同名的 `.ltx` 时一起加载并列出 ILA，也可以用 `probes_file` 指定 |
+| `program_device` | 通过 JTAG 把比特流下载到 FPGA，掉电后会丢失。链上有多个器件时，选型号与比特流一致的 FPGA。会沿用 Hardware Manager 里已有的连接。比特流旁边有同名的 `.ltx` 时一起加载并列出 ILA，也可以用 `probes_file` 指定。之后用 `query_waveform` 抓波形 |
 
 ### 了解工程
 
@@ -85,7 +85,7 @@
 
 | 工具 | 说明 |
 |---|---|
-| `query_waveform` | 在 VCD 文件里查找信号、某段时间内的变化、X/Z，以及多个信号同时满足条件的时刻。不需要 Vivado。返回的数量有上限，截断时会注明。查询结果不等于仿真通过 |
+| `query_waveform` | 在 VCD 文件里查找信号、某段时间内的变化、X/Z，以及多个信号同时满足条件的时刻，不需要 Vivado。加上 `capture` 时，先从开发板的 ILA 抓一段波形存成 VCD，再直接分析，见[从开发板抓波形](DIAGNOSTICS_GUIDE.md#从开发板抓波形)。返回的数量有上限，截断时会注明。查询结果不等于仿真通过 |
 | `set_wave_zoom` | 设置 XSim 波形窗口的时间范围。会重新加载波形配置，没有保存的改动会丢失 |
 | `set_wave_analog` | 把信号显示为模拟波形。请先设置时间范围，再设置模拟显示，否则后者会被重置 |
 

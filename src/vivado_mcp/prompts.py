@@ -273,7 +273,7 @@ def ila_hardware_debug() -> str:
         title="ILA 硬件调试",
         applies="需要在已实现 FPGA 上观察内部状态，规划/核对 ILA probes，并保证 bitstream 与 LTX 匹配。",
         not_for="没有可复现触发条件的无限抓取，或试图用 ILA 替代仿真、CDC 和 timing signoff。",
-        tools=("get_project_info", "get_utilization_report", "get_timing_report", "check_bitstream_readiness", "generate_bitstream", "parse_bit_header", "parse_ltx", "program_device", "run_tcl"),
+        tools=("get_project_info", "get_utilization_report", "get_timing_report", "check_bitstream_readiness", "generate_bitstream", "parse_bit_header", "parse_ltx", "program_device", "query_waveform", "run_tcl"),
         prerequisites=(
             "明确硬件症状、触发条件、要证明/排除的假设、目标信号、所需前后触发窗口、采样时钟及预期事件频率；没有可证伪假设即 BLOCKED。",
             "用 `get_project_info` 确认器件与实现状态，用 `get_utilization_report` 评估 BRAM/LUT/时钟余量；确认新增 debug core 可能改变布局和 timing。",
@@ -284,7 +284,7 @@ def ila_hardware_debug() -> str:
             "Build impact：通过 `run_tcl` 检查/创建 debug core 和连接，仅按已批准计划修改；重新综合/实现后调用 `get_utilization_report` 与 `get_timing_report`，确认 ILA 未造成新的拥塞或违例。",
             "Artifact gate：调用 `check_bitstream_readiness` 后才 `generate_bitstream`。分别用 `parse_bit_header` 和 `parse_ltx` 核对器件、时间/来源及 probe，固定记录 bit/ltx/commit 三元组；任何一项不匹配即 BLOCKED。",
             "Program gate：列出目标 hardware server/device 与 DNA/part 等可核对信息；用户明确确认后才调用 `program_device`，用 `probes_file` 指定配对的 .ltx，并核对返回的 ILA 列表。不得仅按列表第一个 target 编程。",
-            "Capture：通过 `run_tcl` 使用 Vivado hardware manager 命令（手动打开用 `open_hw_manager`，2019.1 及更早用 `open_hw`；关闭对应 `close_hw_manager` / `close_hw`）选择明确的 device/ILA，配置触发、arm、等待和上传；每次采集记录触发配置、采样时钟、depth、bit/ltx 标识与环境条件。",
+            "Capture：先用 `query_waveform(capture={})` 列出 ILA、探针名和位宽，再用 `capture={\"trigger\": {...}}` 设触发、等待并读回，波形存到 `file_path` 并直接分析；没有思路时先用 `capture={\"now\": true}` 看信号的实际值。返回 not_triggered 表示没有抓到，不能当成证据。每次采集记录触发配置、采样时钟、depth、bit/ltx 标识与环境条件。多窗口、触发状态机等高级设置仍通过 `run_tcl` 完成（手动打开硬件管理器用 `open_hw_manager`，2019.1 及更早用 `open_hw`）。",
             "Re-measure：根据一次采集只更新一个假设或探针计划。若两轮采集均不能区分假设，停止并说明缺少的可观测性，而不是不断扩大 probe 集。",
         ),
         pass_condition="实现与 post-route timing 通过；bitstream、LTX、器件和 commit 可证明配对；触发条件可重复命中；采集证据能支持或否定明确假设。成功下载但没有有效采集不算 PASS。",

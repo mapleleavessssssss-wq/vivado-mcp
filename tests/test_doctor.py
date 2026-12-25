@@ -683,3 +683,15 @@ def test_broken_config_file_is_named_and_left_alone(setup, check_id):
     if doctor.tomllib is not None or check_id == "mcp_claude_code":
         assert check.status == "critical" and str(path) in check.proposed_action
     assert path.read_text(encoding="utf-8") == "{ broken"
+
+
+@pytest.mark.parametrize(("content", "vendor"), [
+    ("## 此文件由 SynthPilot 注入，已由用户清理。\n## 备份: init.tcl.synthpilot_backup\n", None),
+    ("  # mcp_stop_server\nputs keep_me\n", None),
+    ('# begin\nproc mcp_stop_server {} {\n    puts "SynthPilot: Stopped"\n}\n', "SynthPilot"),
+    ("source C:/synthpilot/tcl_server.tcl\n", "SynthPilot"),
+    ("mcp_stop_server\n", "未知 MCP 产品"),
+])
+def test_only_active_code_counts_as_another_product(content, vendor):
+    """卸载后留下的说明只是注释,不会占用端口。"""
+    assert doctor._has_other_vendor_injection(content) == vendor

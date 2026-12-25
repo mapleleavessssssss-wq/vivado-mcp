@@ -183,15 +183,17 @@ def _build_injection_block(server_script: Path, port: int) -> str:
 
 
 def _has_other_vendor_injection(content: str) -> str | None:
-    """检测是否有其他 MCP 产品（如 SynthPilot）的注入，返回名称以便提示用户。"""
-    indicators = {
-        "SynthPilot": ["SynthPilot", "synthpilot"],
-        "未知 MCP 产品": ["mcp_stop_server"],
-    }
-    for name, keywords in indicators.items():
-        for kw in keywords:
-            if kw in content:
-                return name
+    """检测是否有其他 MCP 产品（如 SynthPilot）的注入，返回名称以便提示用户。
+
+    只看会执行的行。注释里提到名字（例如卸载后留下的说明）不会占用端口。
+    """
+    code = "\n".join(
+        line for line in content.splitlines() if not line.lstrip().startswith("#")
+    ).lower()
+    indicators = {"SynthPilot": "synthpilot", "未知 MCP 产品": "mcp_stop_server"}
+    for name, keyword in indicators.items():
+        if keyword in code:
+            return name
     return None
 
 

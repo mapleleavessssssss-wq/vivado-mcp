@@ -332,6 +332,7 @@ if {{[catch {{
         }}
         puts $__line
     }}
+    if {{[llength $__ilas] > 0}} {{ puts "抓波形用 query_waveform 的 capture 参数" }}
     if {{[llength $__ilas] < {want}}} {{
         puts "\\[WARN\\] 比特流已下载,但检测到的 ILA 比探针文件里少。常见原因:"
         puts "  1. dbg_hub 的时钟没有跑起来(例如 MMCM 没有锁定,或 Zynq 的 PS 还没有启动)"
@@ -340,6 +341,89 @@ if {{[catch {{
 }} __err]}} {{
     puts "\\[WARN\\] 比特流已下载,但读取 ILA 失败: $__err"
 }}
+"""
+
+# 列出当前器件上的 ILA 和探针。无占位符。
+# 位宽从触发比较值取(形如 eq8'hXX),它就是设触发时要写的宽度;只能采集、不能触发的探针
+# 没有这个值,位宽改从 PROBE_PORT_BIT_COUNT 取。名字放在最后,里面可以有任何字符。
+# 输出:VMCP_ILA_DEV:<器件> / VMCP_ILA:<深度>|<状态>|<名字> / VMCP_ILA_CELL:<实例名>
+# / VMCP_PROBE:<可触发的位宽,可空>|<端口位宽,可空>|<名字>,探针跟在所属 ILA 后面
+QUERY_HW_ILAS = """\
+set __dev ""
+catch { set __dev [current_hw_device] }
+puts "VMCP_ILA_DEV:$__dev"
+foreach __i [get_hw_ilas -quiet] {
+    set __depth ""
+    set __status ""
+    catch { set __depth [get_property CONTROL.DATA_DEPTH $__i] }
+    catch { set __status [get_property STATUS.CORE_STATUS $__i] }
+    puts "VMCP_ILA:$__depth|$__status|$__i"
+    # 实例名在新版本里是 CELL_NAME,旧版本里是 INSTANCE_NAME
+    if {![catch {get_property CELL_NAME $__i} __v]
+            || ![catch {get_property INSTANCE_NAME $__i} __v]} { puts "VMCP_ILA_CELL:$__v" }
+    foreach __p [get_hw_probes -quiet -of_objects $__i] {
+        set __w ""
+        set __bits ""
+        catch { regexp {^[a-zA-Z]+(\\d+)'} [get_property TRIGGER_COMPARE_VALUE $__p] -> __w }
+        catch { set __bits [get_property PROBE_PORT_BIT_COUNT $__p] }
+        puts "VMCP_PROBE:$__w|$__bits|$__p"
+    }
+}
+"""
+
+# 按名字取一个 ILA,结果放进 __ila。占位符 {ila}(已转义的 Tcl 字符串)。
+# 不把名字当通配符用:实例名里常有方括号。
+_FIND_HW_ILA = """\
+set __ila ""
+foreach __i [get_hw_ilas -quiet] {{
+    if {{"$__i" eq {ila}}} {{ set __ila $__i; break }}
+}}
+if {{$__ila eq ""}} {{ error "没有找到这个 ILA,可能已经重新下载或断开了" }}
+"""
+
+# 设好触发条件并启动采集。占位符:{ila};{depth} 采样深度,空串表示用最大值;
+# {position} 触发点在缓冲区里的位置,空串表示正中间;{match} AND 或 OR;
+# {probes} 是"探针名 比较值"交替的 Tcl 列表内容;{now} 为 -trigger_now 或空。
+# 先 reset_hw_ila,清掉上一次留在探针上的条件。
+ARM_HW_ILA = _FIND_HW_ILA + """\
+reset_hw_ila $__ila
+if {{"{depth}" ne ""}} {{ set_property CONTROL.DATA_DEPTH {{{depth}}} $__ila }}
+set __depth [get_property CONTROL.DATA_DEPTH $__ila]
+set __pos {{{position}}}
+if {{$__pos eq ""}} {{ set __pos [expr {{$__depth / 2}}] }}
+if {{$__pos >= $__depth}} {{ error "position 必须小于采样深度 $__depth" }}
+set_property CONTROL.TRIGGER_POSITION $__pos $__ila
+set_property CONTROL.TRIGGER_CONDITION {match} $__ila
+foreach {{__name __value}} [list {probes}] {{
+    set __probe ""
+    foreach __p [get_hw_probes -quiet -of_objects $__ila] {{
+        if {{"$__p" eq $__name}} {{ set __probe $__p; break }}
+    }}
+    if {{$__probe eq ""}} {{ error "没有找到探针 $__name" }}
+    set_property TRIGGER_COMPARE_VALUE $__value $__probe
+}}
+run_hw_ila {now} $__ila
+"""
+
+# 等一小段时间,看采集完成没有。占位符 {ila}、{minutes}(wait_on_hw_ila 的单位是分钟)。
+# 到时间没有采满时,不同版本可能报错,也可能正常返回,所以还要看状态。
+# 输出:VMCP_ILA_WAIT:<是否报错>|<经过的毫秒>|<状态>|<报错内容>
+WAIT_HW_ILA = _FIND_HW_ILA + """\
+set __t0 [clock milliseconds]
+set __rc [catch {{ wait_on_hw_ila -timeout {minutes} $__ila }} __err]
+set __ms [expr {{[clock milliseconds] - $__t0}}]
+set __status ""
+catch {{ set __status [get_property STATUS.CORE_STATUS $__ila] }}
+if {{!$__rc}} {{ set __err "" }}
+puts "VMCP_ILA_WAIT:$__rc|$__ms|$__status|[string map [list \\n " "] $__err]"
+"""
+
+# 读回采集的数据,存成 VCD。占位符 {ila}、{path}、{force}(-force 或空)。
+# 输出:VMCP_ILA_SAVED:<深度>|<触发位置>
+SAVE_HW_ILA = _FIND_HW_ILA + """\
+write_hw_ila_data {force} -vcd_file {path} [upload_hw_ila_data $__ila]
+puts "VMCP_ILA_SAVED:[get_property CONTROL.DATA_DEPTH $__ila]|\
+[get_property CONTROL.TRIGGER_POSITION $__ila]"
 """
 
 # 从 JTAG 链上选要编程的 FPGA,结果放进 dev。调用前先设 __bit_part(比特流的器件型号,可为空)

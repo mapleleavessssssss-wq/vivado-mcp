@@ -85,7 +85,7 @@ None of these tools need Vivado to be running.
 
 | Tool | Description |
 |---|---|
-| `query_waveform` | Searches a VCD file for signals, changes in a time window, X/Z, and moments when several signals meet a condition together. Vivado is not needed. The number of results is limited, and truncated results are marked. A clean query doesn't mean the simulation passed |
+| `query_waveform` | Searches a VCD file for signals, changes in a time window, X/Z, and moments when several signals meet a condition together, without Vivado. With `capture`, it first captures a waveform from an ILA on the board, saves it as a VCD file and then analyzes it: `capture={}` lists the ILAs and probes, `capture={"trigger": {"err": "R"}}` waits for a trigger, and `capture={"now": true}` captures at once. The number of results is limited, and truncated results are marked. A clean query doesn't mean the simulation passed |
 | `set_wave_zoom` | Sets the time range of the XSim waveform window. It reloads the wave configuration, so unsaved changes are lost |
 | `set_wave_analog` | Shows a signal as an analog waveform. Set the time range first, because changing it resets the analog display |
 

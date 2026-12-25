@@ -141,7 +141,7 @@ def _bits(value, width):
     return value.rjust(width, value[0] if value[0] in "xz" else "0")
 
 
-def _condition(condition, selected):
+def check_condition(condition, selected):
     if condition is None:
         return None
     if not isinstance(condition, dict):
@@ -179,7 +179,7 @@ def _matches(condition, values, changed):
     return all(values[path] == value for path, value in expected.items())
 
 
-def _validate_query(signals, start_time, end_time, max_events, condition):
+def validate_query(signals, start_time, end_time, max_events, condition):
     if type(start_time) is not int or not 0 <= start_time <= 2**63 - 1:
         raise VcdError("invalid_input", "start_time 必须为非负 64 位 VCD tick。")
     if end_time is not None and (
@@ -225,7 +225,7 @@ def query_vcd(
     condition: dict | None = None,
 ) -> dict:
     """查询 VCD 声明、初值及同一时刻合并后的变化；时间单位为 VCD tick。"""
-    _validate_query(signals, start_time, end_time, max_events, condition)
+    validate_query(signals, start_time, end_time, max_events, condition)
     if not isinstance(file_path, str) or not file_path or len(file_path) > 4096:
         raise VcdError("invalid_input", "file_path 必须为非空本地路径。")
     path = Path(file_path).expanduser()
@@ -263,7 +263,7 @@ def query_vcd(
         raise VcdError(
             "unsupported_value_type", "查询仅支持持久数字逻辑信号，不支持 event/real/string。",
         )
-    predicate = _condition(condition, selected)
+    predicate = check_condition(condition, selected)
     result = {
         "schema_version": 1, "success": True, "format": "vcd",
         "file_path": str(path.resolve()), "file_size_bytes": len(raw),
@@ -314,7 +314,7 @@ def _scan(tokens, widths, selected, predicate, result, start, end, limit):
     current_time = 0
     initial_set = False
     data_seen = False
-    block_open = False
+    block_open = None
     output_size = 0
     last_complete_time = None
 
@@ -362,6 +362,10 @@ def _scan(tokens, widths, selected, predicate, result, start, end, limit):
                 if not stamp.isascii() or not stamp.isdecimal() or len(stamp) > 19:
                     raise VcdError("malformed_vcd", "非法 VCD 时间戳。")
                 timestamp = int(stamp)
+                if block_open == "$dumpvars":
+                    # 有的工具不写 $dumpvars 的 $end。初值仍属于当前时刻，不影响解析
+                    result["warnings"].append("$dumpvars 块缺少 $end，已按下一个时间戳结束处理。")
+                    block_open = None
                 if timestamp < current_time or timestamp > 2**63 - 1 or block_open:
                     raise VcdError("malformed_vcd", "VCD 时间倒退、溢出或 dump 块未结束。")
                 if timestamp != current_time:
@@ -370,11 +374,11 @@ def _scan(tokens, widths, selected, predicate, result, start, end, limit):
             elif token in {"$dumpvars", "$dumpall", "$dumpon", "$dumpoff"}:
                 if block_open:
                     raise VcdError("malformed_vcd", "VCD dump 块嵌套。")
-                block_open = True
+                block_open = token
             elif token == "$end":
                 if not block_open:
                     raise VcdError("malformed_vcd", "VCD 多余的 $end。")
-                block_open = False
+                block_open = None
             elif token == "$comment":
                 _directive(tokens)
             else:

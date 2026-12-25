@@ -57,7 +57,7 @@ def _run_cli(monkeypatch, encoding: str, *args: str) -> tuple[object, str]:
 class TestRedirectedOutput:
     def test_install_and_uninstall_finish(self, monkeypatch, vivado, encoding):
         exe, init_tcl = vivado
-        init_tcl.write_text("# SynthPilot\n", encoding="utf-8")
+        init_tcl.write_text("puts SynthPilot\n", encoding="utf-8")
 
         code, out = _run_cli(monkeypatch, encoding, "install", exe)
         assert code == 0
