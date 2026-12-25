@@ -4,10 +4,13 @@
 """
 
 import asyncio
+import contextlib
 import os
 import re
 import time
+import uuid
 from dataclasses import dataclass, field
+from weakref import WeakKeyDictionary
 
 from vivado_mcp.analysis.vcd_parser import (
     VcdError,
@@ -31,6 +34,11 @@ _FINISHED = ("IDLE", "FULL", "STOPPED")
 _SCOPE = "dut."
 # 触发前保留多少个采样,作为默认的查询起点
 _LEAD_SAMPLES = 16
+
+# 正在采集的 (会话, ILA)。同一个 ILA 只有一套触发设置,第二次采集会清掉第一次的
+_active: set[tuple[int, str]] = set()
+# {会话: {ILA: 最近一次由这里设的触发}},供 resume 核对。None 表示最近一次是立即采集
+_armed: WeakKeyDictionary = WeakKeyDictionary()
 
 _OPERATORS = {"==": "eq", "!=": "neq", ">=": "gteq", "<=": "lteq", ">": "gt", "<": "lt"}
 _VALUE_RE = re.compile(
@@ -111,6 +119,12 @@ def compare_value(value: str | int, width: int) -> str:
     if base == "b":
         if not re.fullmatch(r"[01XRFBN]+", digits):
             raise _bad(f"触发值 {value!r} 不是二进制。十六进制写成 \"'h3F\",十进制写成 \"'d63\"。")
+        if len(digits) != width and re.search("[RFBN]", digits):
+            # 不能补 0:那会变成"其他位必须是 0",和"总线有变化"不是一回事
+            raise _bad(
+                f"触发值 {value!r} 含边沿,要写满 {width} 位,不关心的位写 x,"
+                f"例如 \"{'x' * (width - 1)}R\"。"
+            )
         bits = digits
     elif base == "h":
         if not re.fullmatch(r"[0-9A-FX]+", digits):
@@ -120,9 +134,9 @@ def compare_value(value: str | int, width: int) -> str:
         if not digits.isdecimal():
             raise _bad(f"触发值 {value!r} 不是十进制。")
         bits = f"{int(digits):b}"
-    # 多出来的高位只有全是 0 时才能去掉,否则是写错了位宽
+    # 多出来的高位只有全是 0 时才能去掉,否则是写错了位宽。十六进制的 x 一次占 4 位,多出来不算错
     extra, bits = bits[:-width], bits[-width:]
-    if extra.strip("0"):
+    if extra.strip("0X" if base == "h" else "0"):
         raise _bad(f"触发值 {value!r} 超过探针的 {width} 位。")
     bits = bits.rjust(width, "X" if bits[0] == "X" else "0")
     if not bits.strip("X"):
@@ -201,13 +215,20 @@ def _trigger_pairs(ila: HwIla, trigger: dict) -> list[tuple[str, str]]:
     return pairs
 
 
-def _check_signals(ila: HwIla, names) -> None:
-    """采集前先核对名字,免得等到触发后才发现写错。"""
+def _check_signals(ila: HwIla, signals: list[str], used: list[str]) -> None:
+    """采集前先核对名字,免得等到触发后才发现写错。used 是 condition 用到的信号。"""
+    names = [*signals, *used]
     known = {p.name for p in ila.probes}
     missing = [n for n in names if n.removeprefix(_SCOPE) not in known]
     if missing:
         existing = "、".join(p.name for p in ila.probes) or "无"
         raise _bad(f"{ila.name} 没有这些探针: {'、'.join(missing)}。现有的: {existing}")
+    chosen = [n.removeprefix(_SCOPE) for n in signals]
+    if len(set(chosen)) != len(chosen):
+        raise _bad("signals 里有重复的探针(带不带 dut. 是同一个)。")
+    absent = [n for n in used if n.removeprefix(_SCOPE) not in chosen]
+    if signals and absent:
+        raise _bad(f"condition 用到的信号也要写进 signals: {'、'.join(absent)}")
 
 
 def _condition_signals(condition: dict | None) -> list[str]:
@@ -253,21 +274,56 @@ async def _wait(session, ila_tcl: str, timeout: int) -> tuple[bool, str]:
         await asyncio.sleep(0.3)
 
 
-def _not_triggered(ila: HwIla, status: str, timeout: int) -> VcdError:
-    if "PRE-TRIGGER" in status.upper():
-        reason = (
-            "还在采触发前的数据,很可能是 ILA 的时钟没有跑起来。检查这个时钟和 MMCM/PLL 是否锁定。"
-        )
+def _not_finished(ila: HwIla, status: str, timeout: int, now: bool) -> VcdError:
+    state = status.upper()
+    prefix = f"等了 {timeout} 秒没有采集完成(状态: {status or '未知'})。"
+    clock = "很可能是 ILA 的时钟没有跑起来。检查这个时钟和 MMCM/PLL 是否锁定。"
+    if now:
+        return VcdError("not_triggered", f"{prefix}立即采集不需要等触发,{clock}")
+    if "PRE-TRIGGER" in state:
+        reason = f"还在采触发前的数据,{clock}"
+    elif "POST-TRIGGER" in state:
+        reason = "已经触发,但触发后的数据还没有采满,可能是 ILA 的时钟很慢,或者中途停了。"
     else:
         reason = (
-            '触发条件没有出现。可以用 "now": true 立即采一段,看信号实际是什么值,'
-            "再检查触发值和是否需要先操作板子。"
+            '触发条件没有出现。可以用 "now": true 立即采一段(会取消现在的触发),'
+            "看信号实际是什么值,再检查触发值和是否需要先操作板子。"
         )
     return VcdError(
         "not_triggered",
-        f"等了 {timeout} 秒没有采集完成(状态: {status or '未知'})。{reason}\n"
-        f'{ila.name} 还在等触发。想接着等,用 "resume": true 再调用一次。',
+        f"{prefix}{reason}\n"
+        f'{ila.name} 的触发设置还在。想接着等,用 "resume": true 再调用一次。',
     )
+
+
+async def _save(session, ila_tcl: str, path: str, overwrite: bool) -> str:
+    """读回数据存到 path,返回 Vivado 的输出。
+
+    先存成同一个文件夹里的临时文件,写完整了再改名:中途失败时,原来的文件还在,
+    也不会留下看起来正常的半截文件。
+    """
+    temp = f"{path[:-4]}_{uuid.uuid4().hex[:8]}.vcd"
+    complete = False
+    try:
+        output = await _run(
+            session, SAVE_HW_ILA.format(ila=ila_tcl, path=to_tcl_path(temp)), 120.0,
+        )
+        complete = os.path.isfile(temp)
+        if not complete:
+            raise VcdError("vivado_error", "Vivado 没有报错,但是没有存下波形文件。")
+    finally:
+        if not complete:
+            with contextlib.suppress(OSError):
+                os.unlink(temp)
+    try:
+        if not overwrite and os.path.exists(path):
+            raise FileExistsError("等待期间出现了同名的文件")
+        os.replace(temp, path)
+    except OSError as exc:
+        raise VcdError(
+            "file_error", f"波形已经采集,但不能存成 {path}: {exc}。数据在 {temp},可以直接查询它。",
+        ) from exc
+    return output
 
 
 def _analyse(path: str, signals, condition, start, end, max_events, first, trigger_sample, depth):
@@ -340,39 +396,31 @@ async def capture_ila(
     ila = _pick_ila(ilas, capture.get("ila"))
     trigger = capture.get("trigger") or {}
     pairs = _trigger_pairs(ila, trigger)
-    names = [*(signals or []), *used]
-    _check_signals(ila, names)
+    _check_signals(ila, signals or [], used)
     widths = {p.name: p.width for p in ila.probes}
-    chosen = {n: {"width": widths[n.removeprefix(_SCOPE)]} for n in names}
+    chosen = {n: {"width": widths[n.removeprefix(_SCOPE)]} for n in [*(signals or []), *used]}
     if all(item["width"] for item in chosen.values()):
         check_condition(condition, chosen)
-    ila_tcl = tcl_quote(ila.name)
-    timeout = capture.get("timeout") or 30
-    now = capture.get("now", False)
-    if not capture.get("resume"):
-        await _run(session, ARM_HW_ILA.format(
-            ila=ila_tcl, depth=capture.get("depth") or "",
-            # 立即采集时没有触发前的数据
-            position=0 if now else _blank_if_none(capture.get("position")),
-            match="OR" if capture.get("match") == "any" else "AND",
-            probes=" ".join(f"{tcl_quote(n)} {tcl_quote(v)}" for n, v in pairs),
-            now="-trigger_now" if now else "",
-        ))
-    done, status = await _wait(session, ila_tcl, timeout)
-    if not done:
-        raise _not_triggered(ila, status, timeout)
-
-    saved = await _run(session, SAVE_HW_ILA.format(
-        ila=ila_tcl, path=to_tcl_path(path), force="-force" if capture.get("overwrite") else "",
-    ), 120.0)
+    key = (id(session), ila.name)
+    if key in _active:
+        raise VcdError(
+            "capture_busy",
+            f"{ila.name} 正在被另一次抓波形使用,这次没有改动它。"
+            "等那一次结束(最多到它的 timeout)再试。",
+        )
+    _active.add(key)
+    try:
+        armed, saved = await _acquire(session, ila, capture, pairs, path)
+    finally:
+        _active.discard(key)
     depth, position = (
         int(v) if v.strip().isdecimal() else None
         for v in _tagged(saved, "VMCP_ILA_SAVED:").split("|", 1)
     )
-    trigger_sample = None if now else position
+    trigger_sample = None if capture.get("now") else position
     info = {
         "device": device, "ila": ila.name, "instance": ila.cell, "depth": depth,
-        "trigger": dict(pairs), "match": capture.get("match", "all"),
+        "trigger": armed and armed["trigger"], "match": armed and armed["match"],
         "trigger_sample": trigger_sample,
     }
     try:
@@ -383,8 +431,49 @@ async def capture_ila(
     except (VcdError, OSError) as exc:
         code = exc.code if isinstance(exc, VcdError) else "file_error"
         raise VcdError(code, f"波形已经采集并保存到 {path},但分析失败: {exc}") from exc
+    if capture.get("resume") and armed is None:
+        result["warnings"].append(
+            "resume 读到的是这个 ILA 最近一次采集的数据。这个会话没有用 trigger 设过触发,"
+            "不知道当时的触发条件,数据也可能是以前的,不能当成刚抓到的。"
+        )
     result["capture"] = info
     return result
+
+
+async def _acquire(
+    session, ila: HwIla, capture: dict, pairs: list[tuple[str, str]], path: str,
+) -> tuple[dict | None, str]:
+    """设触发(resume 时不设)、等待、存到 path。返回 (这次采集用的触发设置, 存文件的输出)。
+
+    不是由这里设的触发,设置为 ``None``。
+    """
+    ila_tcl = tcl_quote(ila.name)
+    now = capture.get("now", False)
+    history = _armed.setdefault(session, {})
+    if capture.get("resume"):
+        if ila.name in history and history[ila.name] is None:
+            raise _bad(
+                f"{ila.name} 最近一次是用 now 立即采集的,没有触发可以等。请用 trigger 重新设置。"
+            )
+    else:
+        history.pop(ila.name, None)
+        await _run(session, ARM_HW_ILA.format(
+            ila=ila_tcl, depth=capture.get("depth") or "",
+            # 立即采集时没有触发前的数据
+            position=0 if now else _blank_if_none(capture.get("position")),
+            match="OR" if capture.get("match") == "any" else "AND",
+            probes=" ".join(f"{tcl_quote(n)} {tcl_quote(v)}" for n, v in pairs),
+            now="-trigger_now" if now else "",
+        ))
+        history[ila.name] = None if now else {
+            "trigger": dict(pairs), "match": capture.get("match", "all"),
+        }
+    timeout = capture.get("timeout") or 30
+    done, status = await _wait(session, ila_tcl, timeout)
+    if not done:
+        raise _not_finished(ila, status, timeout, now)
+    saved = await _save(session, ila_tcl, path, capture.get("overwrite", False))
+    return history.get(ila.name), saved
 
 
 def _blank_if_none(value):

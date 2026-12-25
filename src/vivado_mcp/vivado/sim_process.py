@@ -48,7 +48,9 @@ class SimProcess:
     @property
     def id(self) -> str:
         """带上启动时刻和路径的校验值:进程号会被系统重复使用,只认号码可能结束错程序。"""
-        check = zlib.crc32(f"{self.pid}|{self.started:.2f}|{self.exe}".encode())
+        # surrogatepass:路径里可能有不是 UTF-8 的字节
+        text = f"{self.pid}|{self.started:.2f}|{self.exe}".encode("utf-8", "surrogatepass")
+        check = zlib.crc32(text)
         return f"{self.pid}-{check:08x}"
 
 
@@ -100,12 +102,15 @@ def _list_linux() -> Iterator[SimProcess]:
         int(line.split()[1])
         for line in (_PROC / "stat").read_text().splitlines() if line.startswith("btime ")
     )
+    user = os.geteuid()
     for entry in _PROC.iterdir():
         if not entry.name.isdigit():
             continue
         # 进程可能刚好退出,别的用户的进程读不了
         with contextlib.suppress(OSError, ValueError, IndexError):
             if (entry / "comm").read_text().strip() != _KERNEL:
+                continue
+            if entry.stat().st_uid != user:  # root 能读到所有人的进程
                 continue
             # 程序名里可能有空格和括号,从最后一个右括号往后取;state 是第 0 项
             fields = (entry / "stat").read_text().rpartition(")")[2].split()

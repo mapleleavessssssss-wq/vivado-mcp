@@ -113,18 +113,21 @@ def upgrade_steps() -> str:
         if importlib.util.find_spec("pip")
         else f"uv pip install --python {python}"  # uv 建的环境里没有 pip
     )
+    # 装在虚拟环境里时,vivado-mcp 命令通常不在 PATH 里
+    program = f"{python} -m vivado_mcp"
     parts = {part.lower() for part in Path(sys.prefix).parts}
     if _is_editable():
         how = f"在源码目录里依次运行 git pull 和 {pip} -e ."
     elif "archive-v0" in parts:  # uvx 的临时环境
         how = "把 AI 助手配置里的 vivado-mcp 改成 vivado-mcp@latest"
+        program = "uvx vivado-mcp@latest"
     elif {"uv", "tools"} <= parts:
-        how = "运行 uv tool upgrade vivado-mcp"
+        how, program = "运行 uv tool upgrade vivado-mcp", "vivado-mcp"
     elif "pipx" in parts:
-        how = "运行 pipx upgrade vivado-mcp"
+        how, program = "运行 pipx upgrade vivado-mcp", "vivado-mcp"
     else:
         how = f"运行 {pip} -U vivado-mcp"
-    return f"{how}，再运行 vivado-mcp doctor --fix，最后重启 Vivado 和 AI 助手"
+    return f"{how}，再运行 {program} doctor --fix，最后重启 Vivado 和 AI 助手"
 
 
 def session_notice() -> str:

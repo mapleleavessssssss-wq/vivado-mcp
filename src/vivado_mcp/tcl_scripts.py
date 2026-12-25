@@ -418,10 +418,10 @@ if {{!$__rc}} {{ set __err "" }}
 puts "VMCP_ILA_WAIT:$__rc|$__ms|$__status|[string map [list \\n " "] $__err]"
 """
 
-# 读回采集的数据,存成 VCD。占位符 {ila}、{path}、{force}(-force 或空)。
+# 读回采集的数据,存成 VCD。占位符 {ila}、{path}。path 是临时文件名,不会和已有的文件重名。
 # 输出:VMCP_ILA_SAVED:<深度>|<触发位置>
 SAVE_HW_ILA = _FIND_HW_ILA + """\
-write_hw_ila_data {force} -vcd_file {path} [upload_hw_ila_data $__ila]
+write_hw_ila_data -vcd_file {path} [upload_hw_ila_data $__ila]
 puts "VMCP_ILA_SAVED:[get_property CONTROL.DATA_DEPTH $__ila]|\
 [get_property CONTROL.TRIGGER_POSITION $__ila]"
 """

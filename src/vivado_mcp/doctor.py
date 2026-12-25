@@ -806,7 +806,7 @@ def _with_update_result(check: DoctorCheck) -> DoctorCheck:
     """补上有没有新版本。状态不变：版本旧不等于环境有问题，不能影响退出码。"""
     latest = update_check.latest_version(wait=10.0)
     if latest is None:
-        note, action = "没能连上 GitHub，不知道有没有新版本。", None
+        note, action = "没能从 GitHub 查到最新版本号，不知道有没有新版本。", None
     elif update_check.is_newer(latest):
         note, action = f"有新版本 {latest}。", update_check.upgrade_steps()
     else:

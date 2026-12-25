@@ -487,7 +487,7 @@ async def get_run_progress(
     - 日志尾部 N 行(含最新 WARNING / CRITICAL WARNING 原文)
     - 日志最后更新时间(判断 Vivado 是否还在活跃)
 
-    仿真一直不结束时传 ``run_name="sim_1"``:列出本机正在运行的全部 XSim 仿真,说明每个是在前进、
+    仿真一直不结束时传 ``run_name="sim_1"``:列出当前用户正在运行的 XSim 仿真,说明每个是在前进、
     很可能卡住,还是已经停下。这时 Vivado 正忙也能用,不需要会话。
 
     Args:

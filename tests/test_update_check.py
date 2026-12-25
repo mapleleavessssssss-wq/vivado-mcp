@@ -151,6 +151,21 @@ def test_steps_match_the_installation(monkeypatch, prefix, editable, pip, expect
     assert expected in steps and "doctor --fix" in steps and "重启 Vivado" in steps
 
 
+@pytest.mark.parametrize(("prefix", "editable", "command"), [
+    # 装在虚拟环境里时,vivado-mcp 命令通常不在 PATH 里
+    ("/home/u/env", False, "/py -m vivado_mcp doctor --fix"),
+    ("/home/u/src/.venv", True, "/py -m vivado_mcp doctor --fix"),
+    # uvx 不会安装 vivado-mcp 命令
+    ("/home/u/.cache/uv/archive-v0/abc", False, "uvx vivado-mcp@latest doctor --fix"),
+    ("/home/u/.local/share/pipx/venvs/vivado-mcp", False, "运行 vivado-mcp doctor --fix"),
+])
+def test_second_step_can_be_run_as_written(monkeypatch, prefix, editable, command):
+    monkeypatch.setattr(update_check.sys, "prefix", prefix)
+    monkeypatch.setattr(update_check.sys, "executable", "/py")
+    monkeypatch.setattr(update_check, "_is_editable", lambda: editable)
+    assert command in update_check.upgrade_steps()
+
+
 def test_python_path_with_spaces_is_quoted(monkeypatch):
     monkeypatch.setattr(update_check.sys, "executable", "C:/Program Files/py.exe")
     monkeypatch.setattr(update_check, "_is_editable", lambda: False)
@@ -171,7 +186,7 @@ def healthy(monkeypatch, tmp_path):
 @pytest.mark.parametrize(("latest", "text"), [
     ("0.3.32", "[更新 UPDATE] 版本 Version：0.3.31，有新版本 0.3.32"),
     ("0.3.31", "已经是最新版本"),
-    (None, "没能连上 GitHub"),
+    (None, "没能从 GitHub 查到"),
 ])
 def test_doctor_shows_it_without_failing(monkeypatch, healthy, latest, text):
     monkeypatch.setattr(update_check, "_fetch_latest", lambda: latest)

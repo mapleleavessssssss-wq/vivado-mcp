@@ -163,8 +163,11 @@ async def test_trigger_captures_and_returns_the_waveform(board, tmp_path):
         "run hw_ila_1",
         "wait -timeout 0.0500 hw_ila_1",
         "upload hw_ila_1",
-        f"write -vcd_file {path.as_posix()} data_hw_ila_1",
+        board.calls[-1],
     ]
+    # 先存成同一个文件夹里的临时文件,写完整了才换成用户要的名字
+    assert board.calls[-1].startswith(f"write -vcd_file {path.as_posix()[:-4]}_")
+    assert [f.name for f in tmp_path.iterdir()] == [path.name]
     assert result["capture"]["trigger_sample"] == 512 and result["capture"]["ila"] == "hw_ila_1"
     # 默认从触发点前 16 个采样看起,触发用到的探针排在前面
     assert result["query"]["start_time"] == 496
@@ -230,6 +233,7 @@ async def test_waits_until_the_buffer_is_full(board, tmp_path):
 
 @pytest.mark.parametrize(("status", "hint"), [
     ("WAITING FOR TRIGGER", "触发条件没有出现"), ("PRE-TRIGGER CAPTURE", "时钟没有跑起来"),
+    ("POST-TRIGGER CAPTURE", "已经触发"),
 ])
 async def test_no_trigger_is_not_reported_as_a_capture(board, tmp_path, monkeypatch, status, hint):
     clock = iter(range(0, 1000, 10))
@@ -240,6 +244,15 @@ async def test_no_trigger_is_not_reported_as_a_capture(board, tmp_path, monkeypa
     assert not result["success"] and result["error_code"] == "not_triggered"
     assert hint in result["error"] and "resume" in result["error"]
     assert not path.exists() and not any(c.startswith("upload") for c in board.calls)
+
+
+async def test_unfinished_now_is_not_blamed_on_the_trigger(board, tmp_path, monkeypatch):
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(ila_capture.time, "monotonic", lambda: next(clock))
+    board.set(waits=(("0", "POST-TRIGGER CAPTURE"),))
+    result = await _query(board, tmp_path / "a.vcd", capture={"now": True, "timeout": 5})
+    assert "时钟" in result["error"]
+    assert "触发条件" not in result["error"] and "resume" not in result["error"]
 
 
 async def test_timeout_error_with_a_stale_idle_status_is_not_finished(board, tmp_path, monkeypatch):
@@ -259,6 +272,67 @@ async def test_resume_does_not_rearm(board, tmp_path):
     result = await _query(board, tmp_path / "a.vcd", capture={"resume": True})
     assert result["success"] and result["capture"]["trigger_sample"] == 100
     assert not any(c.startswith(("run", "reset", "set")) for c in board.calls)
+
+
+async def test_resume_reports_the_trigger_that_was_set(board, tmp_path, monkeypatch):
+    clock = iter(range(0, 1000, 10))
+    monkeypatch.setattr(ila_capture.time, "monotonic", lambda: next(clock))
+    board.set(waits=(("0", "WAITING FOR TRIGGER"),))
+    trigger = {"trigger": {"state": "4'h3"}, "match": "any", "timeout": 5}
+    assert (await _query(board, tmp_path / "a.vcd", capture=trigger))["error_code"] == (
+        "not_triggered"
+    )
+    board.set(waits=(("0", "IDLE"),))
+    result = await _query(board, tmp_path / "a.vcd", capture={"resume": True})
+    assert result["capture"]["trigger"] == {"state": "eq4'b0011"}
+    assert result["capture"]["match"] == "any"
+    assert not any("resume" in w for w in result["warnings"])
+
+
+async def test_resume_without_a_known_trigger_says_the_data_may_be_old(board, tmp_path):
+    """没有在等触发时,Vivado 会立刻返回,读到的是以前的数据。"""
+    board.prop("hw_ila_1", "CONTROL.TRIGGER_POSITION", 100)
+    result = await _query(board, tmp_path / "a.vcd", capture={"resume": True})
+    assert result["capture"]["trigger"] is None and result["capture"]["match"] is None
+    assert any("可能是以前" in w for w in result["warnings"])
+
+
+async def test_resume_after_now_is_refused(board, tmp_path):
+    """now 会取消原来的触发。再 resume 时没有触发可等,不能把 now 的数据当成抓到了。"""
+    await _query(board, tmp_path / "a.vcd", capture={"trigger": {"state": "1"}})
+    await _query(board, tmp_path / "b.vcd", capture={"now": True})
+    result = await _query(board, tmp_path / "c.vcd", capture={"resume": True})
+    assert result["error_code"] == "invalid_capture" and "没有触发可以等" in result["error"]
+    assert not (tmp_path / "c.vcd").exists()
+
+
+async def test_second_capture_cannot_replace_the_first_trigger(board, tmp_path, monkeypatch):
+    """第一次还在等触发时,第二次会清掉它的触发条件,第一次就会把别人的数据当成自己的。"""
+    second = []
+
+    async def meanwhile(_seconds):
+        if not second:
+            second.append(None)
+            second[0] = await _query(board, tmp_path / "b.vcd", capture={"now": True})
+
+    monkeypatch.setattr(ila_capture.asyncio, "sleep", meanwhile)
+    board.set(waits=(("0", "WAITING FOR TRIGGER"), ("0", "IDLE")))
+    first = await _query(board, tmp_path / "a.vcd", capture={"trigger": {"state": "1"}})
+    assert first["success"] and second[0]["error_code"] == "capture_busy"
+    assert [c for c in board.calls if c.startswith("run")] == ["run hw_ila_1"]
+    # 结束后可以再抓
+    assert (await _query(board, tmp_path / "b.vcd", capture={"now": True}))["success"]
+
+
+async def test_names_with_tcl_characters_are_safe(board, tmp_path):
+    ila, probe = 'u $x [exit] {', 'g[0].$q "a b" } \\ ; [exit]'
+    board.set(ilas=(ila,))
+    board.add(ila, "u_gen[0].ila", {probe: "eq1'bX"})
+    result = await _query(
+        board, tmp_path / "a [exit] $x {.vcd", capture={"trigger": {probe: "R"}},
+    )
+    assert result["success"], result
+    assert f"set {probe} TRIGGER_COMPARE_VALUE eq1'bR" in board.calls
 
 
 async def test_real_wait_error_is_kept(board, tmp_path):
@@ -302,6 +376,9 @@ async def test_no_board_and_no_ila_are_explained(board):
     ({"capture": {"now": True}, "max_events": 0}, "max_events"),
     ({"capture": {"now": True}, "condition": {"op": "equals", "signal": "state",
                                               "value": "11111"}}, "超过声明宽度"),
+    ({"capture": {"now": True}, "signals": ["u_rx/valid"],
+      "condition": {"op": "change", "signal": "state"}}, "写进 signals"),
+    ({"capture": {"now": True}, "signals": ["state", "dut.state"]}, "重复"),
     ({"capture": {"now": True}, "path": "a.csv"}, ".vcd 结尾"),
     ({"capture": {"now": True}, "path": "none/a.vcd"}, "文件夹不存在"),
     ({"capture": {"now": True}, "path": ""}, "file_path"),
@@ -319,7 +396,39 @@ async def test_existing_file_is_kept_unless_overwrite(board, tmp_path):
     result = await _query(board, path, capture={"now": True})
     assert "已经存在" in result["error"] and path.read_text() == "mine" and board.calls == []
     assert (await _query(board, path, capture={"now": True, "overwrite": True}))["success"]
-    assert any(c.startswith("write -force -vcd_file") for c in board.calls)
+    assert path.read_text() == _VCD + "\n"
+
+
+@pytest.mark.parametrize("overwrite", [True, False])
+async def test_failed_save_leaves_no_partial_file(board, tmp_path, overwrite):
+    """写到一半失败(例如硬盘满了)时,原来的文件还在,也不留下看起来正常的半截文件。"""
+    path = tmp_path / "a.vcd"
+    if overwrite:
+        path.write_text("mine")
+    board.tcl.eval("rename write_hw_ila_data _w; proc write_hw_ila_data {args} { "
+                   "_w {*}$args; error {no space left} }")
+    result = await _query(board, path, capture={"now": True, "overwrite": overwrite})
+    assert result["error_code"] == "vivado_error" and "no space left" in result["error"]
+    assert {f.name: f.read_text() for f in tmp_path.iterdir()} == (
+        {"a.vcd": "mine"} if overwrite else {}
+    )
+
+
+async def test_file_created_while_waiting_is_not_overwritten(board, tmp_path):
+    path = tmp_path / "a.vcd"
+    board.tcl.createcommand("mine", lambda: path.write_text("mine"))
+    board.tcl.eval("rename run_hw_ila _r; proc run_hw_ila {args} { mine; _r {*}$args }")
+    result = await _query(board, path, capture={"trigger": {"state": "1"}})
+    assert result["error_code"] == "file_error" and path.read_text() == "mine"
+    # 触发可能很难再等到,数据不能丢
+    (saved,) = [f for f in tmp_path.iterdir() if f != path]
+    assert str(saved) in result["error"] and saved.read_text() == _VCD + "\n"
+
+
+async def test_missing_output_is_not_reported_as_saved(board, tmp_path):
+    board.tcl.eval("proc write_hw_ila_data {args} {}")
+    result = await _query(board, tmp_path / "a.vcd", capture={"now": True})
+    assert result["error_code"] == "vivado_error" and "没有存下" in result["error"]
 
 
 async def test_unreadable_vcd_still_tells_where_the_capture_is(board, tmp_path):
@@ -345,7 +454,9 @@ async def test_missing_session_and_timeout_are_json():
 @pytest.mark.parametrize(("value", "width", "expected"), [
     ("1", 1, "eq1'b1"), ("R", 1, "eq1'bR"), ("f", 1, "eq1'bF"), ("10", 4, "eq4'b0010"),
     ("x1", 4, "eq4'bXXX1"), ("8'h3F", 8, "eq8'b00111111"), ("'h0x", 8, "eq8'b0000XXXX"),
-    ("'h07", 3, "eq3'b111"), ("!='d10", 4, "neq4'b1010"), ("> 'd2", 4, "gt4'b0010"),
+    ("'h07", 3, "eq3'b111"),
+    ("6'hX3", 6, "eq6'bXX0011"), ("xxxR", 4, "eq4'bXXXR"),
+    ("!='d10", 4, "neq4'b1010"), ("> 'd2", 4, "gt4'b0010"),
     ("<=8'b1111_0000", 8, "lteq8'b11110000"), (3, 4, "eq4'b0011"),
 ])
 def test_compare_value(value, width, expected):
@@ -355,6 +466,7 @@ def test_compare_value(value, width, expected):
 @pytest.mark.parametrize(("value", "width"), [
     ("2", 4), ("0x3F", 8), ("'hFF", 4), ("4'h1", 8), ("xx", 2), (">1x", 2), ("", 1), ("'d1x", 8),
     ("1; exec x", 8), ('1"]', 8), (-1, 4), (True, 1), (None, 1), ("_", 1), ("'hR", 4),
+    ("R", 4), ("B", 8),  # 补 0 会变成"其他位必须是 0",和"这条总线有变化"不是一回事
 ])
 def test_bad_compare_value(value, width):
     with pytest.raises(VcdError):
