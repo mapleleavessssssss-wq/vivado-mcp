@@ -1,6 +1,6 @@
 [project]
 name = "vivado-mcp"
-version = "0.3.30"
+version = "0.3.31"
 description = "让 AI 助手（Claude Code、Codex 等）直接操作本机的 Vivado：跑综合和实现、分析时序、检查约束、下载比特流。MCP server for AMD/Xilinx Vivado."
 readme = "README.md"
 requires-python = ">=3.10"
