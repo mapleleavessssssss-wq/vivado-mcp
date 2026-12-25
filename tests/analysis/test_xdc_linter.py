@@ -348,6 +348,7 @@ def test_port_forms_match_across_statements(tmp_path, pin_token, iostd_token):
     "[get_ports [list clk led[0]]]",
     r"[get_ports [list clk led\[0\]]]",
     "[get_ports -quiet {clk led[0]}]",
+    "[get_ports {\n    clk\n    led[0]\n}]",
 ])
 def test_iostd_port_list_recognized(tmp_path, target):
     """UG903 允许 XDC 使用 list 命令,列表里的端口都算已设置电平。"""
@@ -366,10 +367,6 @@ UNRESOLVED_IOSTD = [
     "set_property IOSTANDARD LVCMOS18 [get_ports -filter {DIRECTION == IN}]\n",
     "set_property IOSTANDARD LVCMOS18 [get_ports -of_objects [get_iobanks 34]]\n",
     "set_property IOSTANDARD LVCMOS18 [get_ports $my_ports]\n",
-    "set_property IOSTANDARD LVCMOS18 [get_ports {\n    clk\n    rst\n}]\n",
-    "set_property -dict {\n    IOSTANDARD LVCMOS18\n    SLEW FAST\n} [get_ports clk]\n",
-    'set_property -dict "IOSTANDARD LVCMOS18 SLEW FAST" [get_ports clk]\n',
-    "set_property -dict [list IOSTANDARD LVCMOS18] [get_ports clk]\n",
 ]
 
 
@@ -409,3 +406,94 @@ def test_missing_iostd_still_reported(tmp_path, statement):
         statement + "set_property PACKAGE_PIN W5 [get_ports clk]\n", encoding="utf-8",
     )
     assert [i.rule for i in lint_xdc_file(xdc)] == ["MISSING_IOSTANDARD"]
+
+
+# -- 等价写法和看不懂的写法 ----------------------------------------------------- #
+
+EQUIVALENT_PINS = [
+    "set_property -dict [list PACKAGE_PIN W5 IOSTANDARD LVCMOS33] [get_ports {port}]\n",
+    "set_property -dict {{\n  PACKAGE_PIN W5\n  IOSTANDARD LVCMOS33\n}} [get_ports {port}]\n",
+    'set_property -dict "PACKAGE_PIN W5 IOSTANDARD LVCMOS33" [get_ports {port}]\n',
+    "set_property -dict {{PACKAGE_PIN {{W5}} IOSTANDARD LVCMOS33}} [get_ports {port}]\n",
+    "set_property -quiet -dict {{PACKAGE_PIN W5 IOSTANDARD LVCMOS33}}"
+    " [get_ports -quiet {port}]\n",
+    'set_property PACKAGE_PIN "W5" [get_ports {port}]\n'
+    "set_property IOSTANDARD LVCMOS33 [get_ports {port}]\n",
+    "set_property LOC W5 [get_ports {port}]\n"
+    "set_property IOSTANDARD LVCMOS33 [get_ports {port}]\n",
+    "set_property -dict {{IOSTANDARD LVCMOS33 LOC W5}} [get_ports {port}]\n",
+]
+
+
+@pytest.mark.parametrize("statement", EQUIVALENT_PINS)
+def test_equivalent_forms_are_checked(tmp_path, statement):
+    one = tmp_path / "one.xdc"
+    one.write_text(statement.format(port="clk"), encoding="utf-8")
+    assert "PASS" in format_lint_report(lint_xdc_files([one]))
+    two = tmp_path / "two.xdc"
+    two.write_text(
+        statement.format(port="clk") + statement.format(port="led0"), encoding="utf-8")
+    assert [i.rule for i in lint_xdc_file(two)] == ["PIN_CONFLICT"]
+
+
+@pytest.mark.parametrize("text,line", [
+    ("set p W5\nset_property PACKAGE_PIN $p [get_ports clk]\n", 2),
+    ("set_property PACKAGE_PIN W5 [get_ports $port]\n", 1),
+    ("foreach {pin port} {W5 clk U16 led} {\n"
+     "    set_property PACKAGE_PIN $pin [get_ports $port]\n}\n", 2),
+    ("foreach {p n} $map {set_property PACKAGE_PIN $p [get_ports $n]}\n", 1),
+    ("set_property PACKAGE_PIN [lindex $pins 0] [get_ports clk]\n", 1),
+    ("set_property -dict $cfg [get_ports clk]\n", 1),
+    ("set_property PACKAGE_PIN W5 [get_ports -filter {NAME == clk}]\n", 1),
+    ("set_property -dict {\n  PACKAGE_PIN W5\n", 1),  # 漏写右括号
+    ("reset_property PACKAGE_PIN [get_ports clk]\n", 1),
+    ("place_ports clk W5\n", 1),
+])
+def test_unreadable_pin_lines_are_listed_and_not_pass(tmp_path, text, line):
+    xdc = tmp_path / "v.xdc"
+    xdc.write_text(text, encoding="utf-8")
+    report = lint_xdc_files([xdc])
+    assert [(i.rule, i.line) for i in report.issues] == [("NOT_CHECKED", line)]
+    out = format_lint_report(report)
+    assert "PASS" not in out
+    assert f"第 {line} 行没有检查" in out
+
+
+def test_missing_brace_does_not_hide_following_lines(tmp_path):
+    xdc = tmp_path / "b.xdc"
+    xdc.write_text(
+        "set_property -dict {PACKAGE_PIN W5 [get_ports a]\n"
+        "set_property -dict {PACKAGE_PIN U16 IOSTANDARD LVCMOS33} [get_ports b]\n"
+        "set_property -dict {PACKAGE_PIN U16 IOSTANDARD LVCMOS33} [get_ports c]\n",
+        encoding="utf-8")
+    assert [(i.rule, i.line) for i in lint_xdc_file(xdc)] == [
+        ("NOT_CHECKED", 1), ("PIN_CONFLICT", 2),
+    ]
+
+
+@pytest.mark.parametrize("text", [
+    # Digilent Master XDC 的写法:整行注释,行尾再带一段说明
+    "## Clock signal\n"
+    "#set_property -dict { PACKAGE_PIN E3    IOSTANDARD LVCMOS33 } [get_ports { CLK100MHZ }];"
+    " #IO_L12P_T1_MRCC_35 Sch=gclk[100]\n"
+    "#create_clock -add -name sys_clk_pin -period 10.00 -waveform {0 5}"
+    " [get_ports { CLK100MHZ }];\n",
+    "#set_property PACKAGE_PIN $p [get_ports $n]\n",
+    # 和端口引脚无关的约束
+    "set_property LOC GTXE2_CHANNEL_X0Y7 [get_cells gt/i]\n"
+    "set_property CFGBVS VCCO [current_design]\n"
+    "set_property PULLUP true [get_ports rst]\n"
+    "set_property -dict {SLEW FAST DRIVE 8} [get_ports {led[0]}]\n"
+    "set_false_path -from [get_ports $rst]\n",
+])
+def test_comments_and_unrelated_constraints_still_pass(tmp_path, text):
+    xdc = tmp_path / "m.xdc"
+    xdc.write_text(text, encoding="utf-8")
+    assert "PASS" in format_lint_report(lint_xdc_files([xdc]))
+
+
+@pytest.mark.parametrize("path,word", [("", "路径为空"), (".", "目录")])
+def test_empty_path_and_directory_are_reported(path, word):
+    [issue] = lint_xdc_files([path]).issues
+    assert issue.rule == "FILE_NOT_FOUND"
+    assert word in issue.message

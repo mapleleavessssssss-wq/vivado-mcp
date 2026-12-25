@@ -41,6 +41,7 @@ class SimLogTail:
     log_path: str       # 完整路径,如 ".../sim_1/behav/xsim/xvlog.log"
     body: str           # tail 出的行拼接(无前缀 / 无行号,适合喂给 scan_nonstandard_errors)
     start_line: int     # tail 第一行在原文件中的行号偏移(0-based,scan 会 +1)
+    modified: str = ""  # 日志修改时间,用来判断是不是这次仿真留下的
 
 
 @dataclass
@@ -111,15 +112,10 @@ class WarningReport:
 
 _KNOWN_CATEGORIES: dict[str, tuple[str, str]] = {
     "Vivado 12-1411": (
-        "GT_PIN_CONFLICT",
-        "GT端口PACKAGE_PIN约束与IP内部LOC冲突。\n"
-        "  原因: IP 内部 GT Location 约束已锁定通道映射，XDC 中的 PACKAGE_PIN 与其冲突。\n"
-        "  修复方法:\n"
-        "  1. [推荐] 删除 XDC 中 GT 端口的 PACKAGE_PIN 约束，让 IP 自动分配\n"
-        "  2. 修正 XDC 引脚顺序使其与 IP 内部 Lane 映射一致\n"
-        "  注意: disable_gt_loc 仅对 UltraScale+(GT Wizard)有效，"
-        "7-Series(pcie_7x)的 LOC 由 .ttcl 模板无条件生成，该参数无效。\n"
-        "  诊断: 运行 inspect_ip_params(filter_keyword='gt') 确认 IP 支持哪些 GT 参数",
+        "PIN_PLACEMENT_FAILED",
+        "端口没能放到 PACKAGE_PIN 指定的引脚,这条约束没有生效。\n"
+        "  常见原因: 引脚名在当前器件和封装里无效;引脚已被别的端口占用;同一个端口重复约束。\n"
+        "  修复: 核对工程的器件型号(part)和板卡原理图,再运行 xdc_lint 查重复的引脚约束。",
     ),
     "Vivado 12-2285": (
         "GT_LOC_CONFLICT",
@@ -138,8 +134,17 @@ _KNOWN_CATEGORIES: dict[str, tuple[str, str]] = {
         "时序违例。运行 report_timing_summary 查看详情。",
     ),
     "Vivado 12-180": (
-        "CLOCK_NOT_FOUND",
-        "时钟约束目标不存在。检查create_clock的端口名是否与RTL一致。",
+        "CELL_NOT_FOUND",
+        "约束里的 get_cells 没有匹配到任何单元(No cells matched)。\n"
+        "  修复: 用 run_tcl('get_cells -hierarchical *关键字*') 查综合后的实际名字。\n"
+        "  综合可能改名、合并或优化掉单元,需要保留时在 RTL 中加 (* keep = \"true\" *)。",
+    ),
+    "Common 17-55": (
+        "OBJECT_NOT_FOUND",
+        "命令没有拿到对象(expects at least one object),这条约束没有生效。\n"
+        "  常见原因: get_ports / get_cells / get_nets 里的名字和设计不一致,"
+        "或漏了 get_ports 的花括号。\n"
+        "  修复: 核对名字,端口可用 run_tcl('get_ports *') 列出。",
     ),
     "Synth 8-3295": (
         "UNCONNECTED_PORT",
@@ -162,12 +167,15 @@ _KNOWN_CATEGORIES: dict[str, tuple[str, str]] = {
         "  修复: 查看日志里更早的 ERROR 条目定位真正原因。",
     ),
     "Synth 8-27": (
-        "SYNTH_SYNTAX_ERROR",
-        "综合时发现 HDL 语法错误。修复: 查看错误前后的文件名和行号。",
+        "UNSUPPORTED_SYNTAX",
+        "综合不支持这种 HDL 写法(not supported),仿真能通过也不能综合。\n"
+        "  修复: 按消息里的文件名和行号,换成可综合的写法。",
     ),
     "Synth 8-439": (
-        "PORT_MISSING",
-        "实例化模块端口缺失或不匹配。检查模块声明和实例化端口列表是否一致。",
+        "MODULE_NOT_FOUND",
+        "找不到被实例化的模块(module not found)。\n"
+        "  常见原因: 源文件没有加进工程、模块名大小写不一致,或 IP 还没有生成。\n"
+        "  修复: 加入源文件;是 IP 时先运行 generate_target all [get_ips <名字>]。",
     ),
     "Place 30-58": (
         "PLACE_FAILED",
@@ -177,11 +185,13 @@ _KNOWN_CATEGORIES: dict[str, tuple[str, str]] = {
     "Route 35-162": (
         "ROUTE_FAILED",
         "布线失败(可能是拥塞或资源冲突)。\n"
-        "  修复: 报 report_route_status,考虑降低时钟频率或增加布线优先级。",
+        "  修复: 运行 report_route_status 查看没有布通的网络，再检查拥塞和引脚位置。",
     ),
     "Vivado 12-1790": (
-        "MISSING_PIN_CONSTRAINT",
-        "端口缺少 PACKAGE_PIN 或 LOC 约束。检查 XDC 文件是否遗漏了该端口的引脚分配。",
+        "EVALUATION_LICENSE",
+        "设计里有 IP 用的是评估许可证(Evaluation License),"
+        "生成的比特流可能在运行一段时间后停止工作。\n"
+        "  修复: 正式使用前换成正式许可证;只做评估时可以忽略。",
     ),
     "Vivado 12-4385": (
         "CLOCK_PLACEMENT",
@@ -199,6 +209,23 @@ _KNOWN_CATEGORIES: dict[str, tuple[str, str]] = {
         "  修复: 在 XDC 中为该端口添加 PACKAGE_PIN 约束，或确认是否为未使用端口。",
     ),
 }
+
+# 12-1411 多数是普通 IO 引脚写错,消息里明显是高速收发器(GT)时才用这份建议
+_GT_PIN_CONFLICT = (
+    "GT_PIN_CONFLICT",
+    "GT 端口的 PACKAGE_PIN 约束与 IP 内部的 LOC 冲突。\n"
+    "  原因: IP 内部已经锁定 GT 通道的位置，XDC 中的 PACKAGE_PIN 与它不一致。\n"
+    "  修复方法:\n"
+    "  1. [推荐] 删除 XDC 中 GT 端口的 PACKAGE_PIN 约束，让 IP 自动分配\n"
+    "  2. 修正 XDC 引脚顺序使其与 IP 内部 Lane 映射一致\n"
+    "  注意: disable_gt_loc 仅对 UltraScale+(GT Wizard)有效，"
+    "7-Series(pcie_7x)的 LOC 由 .ttcl 模板无条件生成，该参数无效。\n"
+    "  诊断: 运行 inspect_ip_params(ip_name='<IP 名>', filter_keyword='gt') "
+    "确认 IP 支持哪些 GT 参数",
+)
+_RE_GT = re.compile(
+    r"mgt|\bgt[hpxyzm]?_|gt[hpxyzm]e\d|(?<![a-z0-9])[rt]x[pn](?![a-z0-9])", re.IGNORECASE
+)
 
 # ====================================================================== #
 #  编译正则——模块加载时一次编译
@@ -227,7 +254,7 @@ _RE_WARNING_ID = re.compile(r"\[(\w+[\s\-][\w\-]+)\]")
 _RE_SOURCE_FILE = re.compile(r"\[(\S+?\.\w+):(\d+)\]")
 
 # 提取端口名：port xxxx
-_RE_PORT = re.compile(r"port\s+(\S+)", re.IGNORECASE)
+_RE_PORT = re.compile(r"\bport\s+(\S+)", re.IGNORECASE)
 
 # 提取引脚名：package_pin XXXX
 _RE_PIN = re.compile(r"package_pin\s+(\w+)", re.IGNORECASE)
@@ -240,7 +267,7 @@ _NONSTANDARD_PATTERNS: tuple[tuple[re.Pattern, str, str], ...] = (
     (re.compile(r"incorrect\s+freePtr", re.IGNORECASE), "incorrect freePtr", "high"),
     (re.compile(r"\bsegmentation\s*fault\b|\bsegfault\b", re.IGNORECASE), "segfault", "high"),
     (re.compile(r"access\s+violation", re.IGNORECASE), "access violation", "high"),
-    (re.compile(r"\bFATAL\b"), "FATAL", "high"),
+    (re.compile(r"\b(?:UVM_)?FATAL(?:_ERROR)?\b(?!\s*:\s*0\s*$)"), "FATAL", "high"),
     (re.compile(r"\babort(ed)?\b\(?\)?", re.IGNORECASE), "abort", "high"),
     (re.compile(r"out\s+of\s+memory|bad_alloc", re.IGNORECASE), "OOM", "high"),
     (re.compile(r"is not recognized as an internal or external command", re.IGNORECASE),
@@ -251,7 +278,7 @@ _NONSTANDARD_PATTERNS: tuple[tuple[re.Pattern, str, str], ...] = (
 )
 
 # 匹配 VMCP_PRE_BIT 状态行
-_RE_PRE_BIT = re.compile(r"VMCP_PRE_BIT:status=([^,]+),critical_warnings=(-?\d+)")
+_RE_PRE_BIT = re.compile(r"VMCP_PRE_BIT:status=(.*),critical_warnings=(-?\d+)")
 
 # 匹配 VMCP_PRE_BIT_CW 样本行
 _RE_PRE_BIT_CW = re.compile(r"VMCP_PRE_BIT_CW:(.+)")
@@ -344,6 +371,12 @@ def group_warnings(warnings: list[CriticalWarning]) -> list[WarningGroup]:
     for wid, cw_list in buckets.items():
         if wid in _KNOWN_CATEGORIES:
             category, suggestion = _KNOWN_CATEGORIES[wid]
+            if wid == "Vivado 12-1411":
+                gt = sum(bool(_RE_GT.search(f"{cw.port} {cw.message}")) for cw in cw_list)
+                if gt == len(cw_list):
+                    category, suggestion = _GT_PIN_CONFLICT
+                elif gt:
+                    suggestion += f"\n其中 {gt} 条是 GT 端口: {_GT_PIN_CONFLICT[1]}"
         else:
             category = "UNKNOWN"
             suggestion = "未知警告类型，请查阅 Vivado 日志获取详细信息。"
@@ -486,6 +519,7 @@ def parse_sim_logs_output(raw: str) -> tuple[str, list[SimLogTail]]:
     current_path = ""
     current_body: list[str] = []
     current_start = 0
+    current_time = ""
 
     for line in raw.splitlines():
         if line.startswith("VMCP_SIM:sim_dir="):
@@ -494,6 +528,9 @@ def parse_sim_logs_output(raw: str) -> tuple[str, list[SimLogTail]]:
             current_path = line[len("VMCP_SIM_LOG_START:"):].strip()
             current_body = []
             current_start = 0
+            current_time = ""
+        elif line.startswith("VMCP_SIM_LOG_TIME:"):
+            current_time = line[len("VMCP_SIM_LOG_TIME:"):].strip()
         elif line.startswith("VMCP_SIM_LOG_LINE:"):
             rest = line[len("VMCP_SIM_LOG_LINE:"):]
             sep = rest.find("|")
@@ -514,6 +551,7 @@ def parse_sim_logs_output(raw: str) -> tuple[str, list[SimLogTail]]:
                     log_path=current_path,
                     body="\n".join(current_body),
                     start_line=current_start,
+                    modified=current_time,
                 )
             )
             current_path = ""
@@ -521,6 +559,19 @@ def parse_sim_logs_output(raw: str) -> tuple[str, list[SimLogTail]]:
             current_start = 0
 
     return sim_dir, logs
+
+
+_SIM_KINDS = {
+    "behav": "行为仿真", "synth/func": "综合后功能仿真", "synth/timing": "综合后时序仿真",
+    "impl/func": "实现后功能仿真", "impl/timing": "实现后时序仿真",
+}
+
+
+def sim_kind(sim_dir: str, path: str) -> str:
+    """由日志或脚本所在的目录得出仿真类型,如 ``behav (行为仿真)``。"""
+    base, path = sim_dir.replace("\\", "/").rstrip("/") + "/", path.replace("\\", "/")
+    phase = path.removeprefix(base).rsplit("/xsim/", 1)[0]
+    return f"{phase} ({_SIM_KINDS[phase]})" if phase in _SIM_KINDS else phase
 
 
 def parse_launch_scripts_output(
@@ -603,9 +654,16 @@ def format_bat_steps_section(
     但 .bat 集合本身可跑"的关键结论。
     """
     lines: list[str] = []
-    lines.append("=== launch_simulation -scripts_only fallback ===")
+    lines.append("=== 直接运行编译脚本 ===")
     lines.append(f"仿真目录: {sim_dir}")
     lines.append(f"-scripts_only 触发状态: {scripts_only_status}")
+    if results:
+        lines.append(f"仿真类型: {sim_kind(sim_dir, results[0].bat_path)}")
+    if scripts_only_status == "ok":
+        lines.append(
+            "[WARN] 这些脚本是刚生成的,只对应行为仿真。"
+            "如果失败的是综合后或实现后的仿真,下面的结果不适用。"
+        )
     lines.append("")
 
     if not results:

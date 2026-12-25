@@ -1,12 +1,15 @@
 """用真实 stdio MCP 握手验证离线诊断入口；不启动 Vivado。"""
 
 import json
+import re
 import sys
 from pathlib import Path
 
 import pytest
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
+
+from vivado_mcp import __version__
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -24,8 +27,14 @@ async def test_offline_diagnostics_over_stdio(tmp_path):
         async with ClientSession(
             *streams, read_timeout_seconds=30,
         ) as client:
-            await client.initialize()
+            hello = await client.initialize()
+            assert hello.server_info.version == __version__  # 以前显示的是 SDK 的版本
             registered = {tool.name: tool for tool in (await client.list_tools()).tools}
+            # 使用说明里提到的工具都要存在，否则会让 AI 去调用不存在的工具
+            mentioned = set(re.findall(r"[a-z]+(?:_[a-z]+)+", hello.instructions))
+            mentioned.remove("open_project")  # 这是 Tcl 命令
+            assert {"start_session", "get_next_suggestion"} <= mentioned <= set(registered)
+            assert len(hello.instructions.splitlines()) <= 10
             assert "query_waveform" in registered
             assert "baseline_file" in registered["get_timing_report"].input_schema["properties"]
             assert len((await client.list_prompts()).prompts) == 11

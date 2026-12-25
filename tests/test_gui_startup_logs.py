@@ -10,7 +10,7 @@ import pytest
 
 from vivado_mcp.vivado import gui_session
 from vivado_mcp.vivado.base_session import SessionState
-from vivado_mcp.vivado.gui_session import GuiSession
+from vivado_mcp.vivado.gui_session import GuiSession, PortState
 
 
 @pytest.fixture
@@ -95,7 +95,7 @@ def _connect_successfully(monkeypatch, session):
     monkeypatch.setattr(
         asyncio, "open_connection", AsyncMock(return_value=(asyncio.StreamReader(), writer))
     )
-    monkeypatch.setattr(session, "_handshake", AsyncMock(return_value=True))
+    monkeypatch.setattr(session, "_probe_peer", AsyncMock(return_value=PortState.VMCP))
 
 
 def _assert_reported_paths(message, captured):

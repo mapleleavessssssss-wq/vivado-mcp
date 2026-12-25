@@ -222,7 +222,7 @@ class TestGuiSessionProbeThenAttach:
             assert sess._proc is None, "命中外部 server 时不应 spawn"
             assert sess._connected_port == port
             assert sess.mode == "attach", "mode 应反映实际行为(attach),不是用户请求(gui)"
-            assert "attach" in banner
+            assert "已连接到正在运行的 Vivado" in banner
 
             # status_dict 暴露关键字段供上层 / list_sessions 用
             status = sess.status_dict()
@@ -544,13 +544,13 @@ class TestListSessionsExternal:
 
 
 # --------------------------------------------------------------------------- #
-#  握手 token 校验归一(0.3.21 修复补到 _handshake / attach 路径)
+#  握手 token 校验归一(0.3.21 修复补到 _probe_peer / attach 路径)
 # --------------------------------------------------------------------------- #
 
 
 class TestHandshakeTokenUnified:
     def test_verify_probe_resp_shared_logic(self):
-        """probe 与 _handshake 共用的 token 校验:正反例。"""
+        """probe 与 _probe_peer 共用的 token 校验:正反例。"""
         from vivado_mcp.vivado.gui_session import (
             _make_probe_payload,
             _verify_probe_resp,
@@ -567,8 +567,8 @@ class TestHandshakeTokenUnified:
         assert not _verify_probe_resp(["rc", "output"], token)
 
     async def test_attach_path_rejects_unrelated_json_listener(self):
-        """attach 路径(_handshake)不能再被"合法 JSON 但不反射 token"的
-        listener 骗过 —— 0.3.21 只修了 probe 半边,本测试锁住 _handshake。
+        """attach 路径(_probe_peer)不能再被"合法 JSON 但不反射 token"的
+        listener 骗过 —— 0.3.21 只修了 probe 半边,本测试锁住 _probe_peer。
         """
         def echo_unrelated_handler(_: bytes) -> bytes:
             return json.dumps(
@@ -584,7 +584,7 @@ class TestHandshakeTokenUnified:
                 attach_only=False,
             )
             with pytest.raises(Exception):
-                # 握手被拒 → 不 attach → 走 spawn(fake vivado 不存在 → 抛错)
+                # 握手被拒 → 不 attach,也不启动注定绑不上端口的 Vivado
                 await sess.start(timeout=3.0)
             assert sess.attached_external is False, (
                 "token 未反射的 listener 绝不能被 attach"
@@ -1218,7 +1218,7 @@ class TestStartBannerProjectHint:
                 logging.WARNING, logger="vivado_mcp.vivado.gui_session"
             ):
                 banner = await sess.start(timeout=5.0)
-            assert "GUI 会话就绪" in banner, "查询失败不能让 start 整体失败"
+            assert "已连接到正在运行的 Vivado" in banner, "查询失败不能让 start 整体失败"
             assert "提示: 当前 project=" not in banner
             assert "current_project" in caplog.text, "降级必须记录具体原因"
 
@@ -1263,7 +1263,7 @@ class TestStartBannerProjectHint:
                 attach_only=False,
             )
             banner = await sess.start(timeout=5.0)
-            assert "GUI 会话就绪" in banner, "查询超时不能让 start 整体失败"
+            assert "已连接到正在运行的 Vivado" in banner, "查询超时不能让 start 整体失败"
             assert "提示: 当前 project=" not in banner
             assert "已打开工程" not in banner
 

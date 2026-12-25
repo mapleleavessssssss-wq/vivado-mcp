@@ -56,6 +56,8 @@ _SUMMARY_HEADER_RE = re.compile(
 
 # 路径块各字段
 _SLACK_RE = re.compile(r"Slack\s+\((MET|VIOLATED)\)\s*:\s*([-\d.]+)\s*ns")
+# 任何一条路径的开头。没有约束的路径写作 "Slack:  inf",没有 (MET)/(VIOLATED)
+_ANY_SLACK_RE = re.compile(r"^\s*Slack\s*(?:\(\w+\)\s*)?:")
 _SOURCE_RE = re.compile(r"^\s+Source:\s+(.+)")
 _DEST_RE = re.compile(r"^\s+Destination:\s+(.+)")
 _PATH_GROUP_RE = re.compile(r"^\s+Path Group:\s+(\S+)")
@@ -287,7 +289,7 @@ def _parse_paths(text: str) -> list[TimingPath]:
             line = lines[j]
 
             # 遇到下一个 Slack 块，停止
-            if _SLACK_RE.search(line):
+            if _ANY_SLACK_RE.match(line):
                 break
 
             m_src = _SOURCE_RE.match(line)
@@ -380,37 +382,40 @@ def parse_design_stage(raw: str) -> tuple[str, str, str]:
     return (m.group(1).strip(), m.group(2).strip(), m.group(3).strip())
 
 
-def derive_stage_warning(stage: str, synth_status: str, impl_status: str) -> tuple[str, str]:
+def derive_stage_warning(
+    stage: str, synth_status: str, impl_status: str,
+    synth_run: str = "synth_1", impl_run: str = "impl_1",
+) -> tuple[str, str]:
     """根据设计阶段和 run 状态,生成用户友好的 (source_detail, stage_warning) 文案。
 
     规则:
     - post-route:最终数据,不加警告
     - post-place:布线前,提示数据可能不准
     - post-synth:估算,强警告不要当最终结果
-    - impl_1 是 ERROR 状态:特别说明失败原因,强警告
+    - 实现 run 是 ERROR 状态:特别说明失败原因,强警告
     """
     has_impl_error = "ERROR" in impl_status.upper()
 
     if has_impl_error and stage in ("post-synth", "post-place"):
-        detail = f"impl_1 状态={impl_status},未完成布线;当前显示的是前置阶段的估算时序"
+        detail = f"{impl_run} 状态={impl_status},未完成布线;当前显示的是前置阶段的估算时序"
         warning = (
-            "注意: impl_1 失败,下面的时序是综合/布局后的估算,不等同于布线后的最终结果。"
-            "不要据此判断能否烧板,先修复 impl_1 错误。"
+            f"注意: {impl_run} 失败,下面的时序是综合/布局后的估算,不等同于布线后的最终结果。"
+            f"不要据此判断能否烧板,先修复 {impl_run} 错误。"
         )
         return (detail, warning)
 
     if stage == "post-route":
-        return (f"impl_1 状态={impl_status}", "")
+        return (f"{impl_run} 状态={impl_status}", "")
 
     if stage == "post-place":
         return (
-            f"impl_1 状态={impl_status}",
+            f"{impl_run} 状态={impl_status}",
             "注意: 尚未布线,时序数据是布局后估算,可能与 post-route 结果有差异。",
         )
 
     if stage == "post-synth":
         return (
-            f"synth_1 状态={synth_status},impl_1 状态={impl_status or 'Not started'}",
+            f"{synth_run} 状态={synth_status},{impl_run} 状态={impl_status or 'Not started'}",
             "注意: 仅有综合估算时序,未经布局布线。不要作为最终判据。",
         )
 
@@ -517,7 +522,7 @@ def format_timing_report(report: TimingReport) -> str:
         lines.append("")
         lines.append(f"--- 违例路径 Top {len(report.violating_paths)} ---")
         for idx, vp in enumerate(report.violating_paths, 1):
-            tag, advice = analyze_path_pattern(vp)
+            tag, advice = analyze_path_pattern(vp, report.source_stage)
             cdc_hint = ""
             if vp.start_clock and vp.end_clock and vp.start_clock != vp.end_clock:
                 cdc_hint = f"  [CDC: {vp.start_clock}→{vp.end_clock}]"

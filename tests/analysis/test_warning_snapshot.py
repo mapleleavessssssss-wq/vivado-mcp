@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 from vivado_mcp.analysis.warning_parser import CriticalWarning, WarningReport
@@ -18,6 +19,7 @@ from vivado_mcp.analysis.warning_snapshot import (
     WarningDiff,
     diff_warnings,
     format_diff_report,
+    is_same_run,
     load_snapshot,
     snapshot_cw,
 )
@@ -285,20 +287,20 @@ class TestFormatDiffReport:
     """format_diff_report 输出格式。"""
 
     def test_contains_header_and_counts(self):
-        """包含"差分报告"标题和三项计数。"""
+        """包含标题和三项计数。"""
         diff = WarningDiff(
             resolved=[_cw("Vivado 12-1411")],
             newly_added=[_cw("DRC NSTD-1")],
             persistent=[_cw("DRC BIVC-1"), _cw("DRC BIVC-1")],
         )
         text = format_diff_report(diff)
-        assert "CW 差分报告" in text
+        assert "与上一次运行的对比" in text
         assert "已消除 1 条" in text
         assert "新出现 1 条" in text
         assert "仍存在 2 条" in text
 
     def test_resolved_section_has_positive_nudge(self):
-        """已消除区块要有正反馈鼓励语。"""
+        """全部消除时要直接说出来。"""
         diff = WarningDiff(
             resolved=[_cw("Vivado 12-1411")],
             newly_added=[],
@@ -306,8 +308,7 @@ class TestFormatDiffReport:
         )
         text = format_diff_report(diff)
         assert "[-]" in text and "已消除" in text
-        # 正反馈提示
-        assert "修复生效" in text or "修复方向正确" in text
+        assert "上次的 1 条严重警告都已消除。" in text
 
     def test_newly_added_has_warning(self):
         """新出现区块要给警告,避免用户忽视。"""
@@ -321,10 +322,14 @@ class TestFormatDiffReport:
         assert "新问题" in text or "检查" in text or "回滚" in text
 
     def test_all_empty_no_change_message(self):
-        """三项全空给出"无变化"结论。"""
+        """两次都没有时,不能说"修改没有解决它们"。"""
         diff = WarningDiff(resolved=[], newly_added=[], persistent=[])
         text = format_diff_report(diff)
-        assert "未对 CW 造成影响" in text or "完全一致" in text
+        assert "两次都没有严重警告。" in text
+
+    def test_unchanged_warnings(self):
+        text = format_diff_report(WarningDiff(persistent=[_cw("DRC BIVC-1")]))
+        assert "严重警告和上次相同，这次修改没有解决它们。" in text
 
     def test_reduction_only_shows_positive_conclusion(self):
         """只减不增 → 结论"修复方向正确"。"""
@@ -345,3 +350,43 @@ class TestFormatDiffReport:
         )
         text = format_diff_report(diff)
         assert "回滚" in text or "检查" in text
+
+
+class TestComparesRunsNotQueries:
+    """对比的是上一次运行。以前是上一次查询:没重跑就对比,会说"修改没有影响"。"""
+
+    def _save(self, project, ids, log_id):
+        report = _empty_report(errors=0, cw_count=len(ids), warnings=0)
+        snapshot_cw(report, [_cw(i) for i in ids], "impl_1", str(project), log_id)
+
+    def _baseline(self, project, log_id):
+        report, cws = load_snapshot("impl_1", str(project), log_id)
+        return None if report is None else [c.warning_id for c in cws]
+
+    def test_repeated_queries_keep_the_previous_run_as_baseline(self, tmp_path):
+        self._save(tmp_path, ["A 1-1", "B 2-2"], "run1")
+        self._save(tmp_path, ["B 2-2"], "run2")
+        self._save(tmp_path, ["B 2-2"], "run2")  # 重跑之后又查了一次
+        assert self._baseline(tmp_path, "run2") == ["A 1-1", "B 2-2"]
+        assert self._baseline(tmp_path, "run3") == ["B 2-2"]
+
+    def test_first_run_has_no_baseline(self, tmp_path):
+        self._save(tmp_path, ["A 1-1"], "run1")
+        assert self._baseline(tmp_path, "run1") is None
+        assert is_same_run("impl_1", str(tmp_path), "run1")
+        assert not is_same_run("impl_1", str(tmp_path), "run2")
+        assert not is_same_run("impl_1", str(tmp_path), "")
+
+    def test_only_one_previous_run_is_kept(self, tmp_path):
+        """快照文件不能越存越大。"""
+        for n in range(6):
+            self._save(tmp_path, ["A 1-1"], f"run{n}")
+        data = json.loads((tmp_path / ".vmcp" / "last_cw_impl_1.json").read_text("utf-8"))
+        assert data["previous"]["log_id"] == "run4"
+        assert "previous" not in data["previous"]
+
+    def test_snapshot_from_older_version_still_works(self, tmp_path):
+        """旧版本的快照没有 log_id,当作上一次运行。"""
+        self._save(tmp_path, ["A 1-1"], "")
+        self._save(tmp_path, ["B 2-2"], "run2")
+        assert self._baseline(tmp_path, "run2") == ["A 1-1"]

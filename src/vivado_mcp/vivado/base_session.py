@@ -10,8 +10,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -63,24 +65,72 @@ class SessionBusyError(RuntimeError):
     """上一条命令还没返回,本次命令没有发送。会话仍然有效,稍后可以重试。"""
 
 
+def closing_message(session_id: str) -> str:
+    return (
+        f"会话 '{session_id}' 正在关闭，命令没有发送。"
+        "请稍后用 list_sessions 确认；一直没关掉时再调用一次 stop_session。"
+    )
+
+
+def _descendants(pid: int) -> list[int]:
+    """Unix 上 pid 的全部子孙进程。pid 不是本进程启动的,或者查不到时,返回空列表。"""
+    try:
+        with subprocess.Popen(
+            ["ps", "-A", "-o", "pid=,ppid="], stdout=subprocess.PIPE, text=True
+        ) as ps:
+            try:
+                listing = ps.communicate(timeout=2)[0]
+            except subprocess.TimeoutExpired:
+                ps.kill()
+                raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.warning("查不到 Vivado 的子进程,只结束启动脚本: %s", exc)
+        return []
+    children: dict[int, list[int]] = {}
+    for line in listing.splitlines():
+        child, parent = map(int, line.split())
+        children.setdefault(parent, []).append(child)
+    # 进程号可能已经被别的程序重新使用,不能结束不是自己启动的进程
+    if pid not in children.get(os.getpid(), []):
+        return []
+    found, todo = [], [pid]
+    while todo:
+        for child in children.get(todo.pop(), []):
+            found.append(child)
+            todo.append(child)
+    return found
+
+
 async def kill_process_tree(
     proc: asyncio.subprocess.Process, pid: int, timeout: float
 ) -> None:
     """强制结束 MCP 启动的 Vivado,并等它退出。
 
     Windows 上 ``proc`` 是 vivado.bat 的 cmd 外壳,只结束它会留下 vivado.exe,
-    所以用 ``taskkill /T`` 结束整个进程树。Unix 只结束 ``proc`` 本身,
-    vivado 包装脚本没有 exec 时可能留下子进程;主要用户在 Windows,暂不改用进程组。
+    所以用 ``taskkill /T`` 结束整个进程树。Unix 上 ``proc`` 可能是没有 exec 的包装脚本,
+    所以连它的子孙进程一起结束。不用单独的进程组:有些客户端靠结束整组进程来收尾,
+    那样会漏掉 Vivado。
 
     Raises:
         asyncio.TimeoutError: 超过 ``timeout`` 秒仍未退出。
     """
     if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, timeout=timeout
-        )
+        # 放到线程里:服务端退出时要同时结束多个 Vivado,不能一个等一个
+        try:
+            await asyncio.to_thread(
+                subprocess.run,
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise asyncio.TimeoutError(f"taskkill {timeout}s 内没有完成") from exc
     else:
+        children = await asyncio.to_thread(_descendants, proc.pid)
         proc.kill()
+        for child in children:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(child, signal.SIGKILL)
     await asyncio.wait_for(proc.wait(), timeout=timeout)
 
 
@@ -89,6 +139,10 @@ class BaseSession(ABC):
 
     子类必须实现 ``start``、``execute``、``stop``、``is_alive``。
     """
+
+    # 服务端正在退出:客户端通常只等约 2 秒就强制结束服务端,有命令在跑时不再等 Vivado
+    # 自己退出,否则它会一直留在后台。用户调用 stop_session 时保持 False。
+    exiting: bool = False
 
     def __init__(self, vivado_path: str, session_id: str = "default"):
         self.vivado_path = vivado_path

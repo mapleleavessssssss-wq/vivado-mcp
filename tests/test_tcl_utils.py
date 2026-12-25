@@ -363,3 +363,18 @@ class TestSentinel:
         m = pattern.search(f"<<<{sentinel}_RC=1>>>")
         assert m is not None
         assert m.group(1) == "1"
+
+
+def test_truncated_output_keeps_the_error_at_the_end():
+    """错误原因、stderr 和各种说明都在末尾,只留开头就看不到为什么失败。"""
+    output = "first\n" + "x" * (MAX_OUTPUT_CHARS * 2) + "\nREAL_REASON"
+    summary = TclResult(output=output, return_code=1, is_error=True).summary
+    assert "first" in summary and summary.endswith("REAL_REASON")
+    assert f"中间省略 {len(output) - MAX_OUTPUT_CHARS} 字符" in summary
+    assert len(summary) < MAX_OUTPUT_CHARS + 300
+
+
+def test_identifier_with_trailing_newline_is_rejected():
+    """换行会把 launch_runs <名字> -jobs 4 断成两条命令,而 reset_run 已经执行了。"""
+    with pytest.raises(ValueError):
+        validate_identifier("impl_1\n", "run_name")

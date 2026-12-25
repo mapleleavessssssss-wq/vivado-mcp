@@ -35,7 +35,7 @@ class CompileReport:
     files: list[str] = field(default_factory=list)
     issues: list[CompileIssue] = field(default_factory=list)
     return_code: int = 0
-    raw_stderr: str = ""
+    raw_stderr: str = ""  # 工具的原始输出(stderr 在前,stdout 在后)
     install_hint: str = ""
     # 输入文件本身不适用本检查时(如 VHDL)的跳过原因,正常为空
     skip_reason: str = ""
@@ -261,8 +261,14 @@ def compile_check(
         if any(f.lower().endswith(".sv") for f in file_strs):
             cmd.insert(1, "-g2012")
     else:
-        # verilator --lint-only:静态检查,不编译
-        cmd = [exe_path, "--lint-only", "-Wall"] + file_strs
+        # verilator --lint-only:静态检查,不编译。
+        # -Wno-fatal:只有警告时返回 0。默认会返回非 0,和真正的失败分不开
+        cmd = [exe_path, "--lint-only", "-Wall", "-Wno-fatal"] + file_strs
+
+    # `include 按源文件所在目录查找,和 Vivado 一致。两个工具默认只找当前目录,
+    # 而 MCP 进程的当前目录和工程无关
+    dirs = dict.fromkeys(os.path.dirname(os.path.abspath(f)) for f in file_strs)
+    cmd[1:1] = [f"-I{d}" for d in dirs]
 
     # 准备 env:父进程 PATH snapshot 过旧时,iverilog.exe 启动会找不到
     # 依赖 DLL(0xC0000135 STATUS_DLL_NOT_FOUND)。把 exe 所在目录补到 PATH
@@ -297,10 +303,10 @@ def compile_check(
         return report
 
     report.return_code = r.returncode
-    report.raw_stderr = (r.stderr or "").strip()
 
     # iverilog 的诊断同时写 stderr 和 stdout;verilator 主要写 stderr
     combined = ((r.stderr or "") + "\n" + (r.stdout or "")).strip()
+    report.raw_stderr = combined
     if tool_name == "iverilog":
         report.issues = _parse_iverilog(combined)
     else:
@@ -352,6 +358,9 @@ def format_compile_report(report: CompileReport) -> str:
     header = f"=== Verilog 编译检查 ({report.tool_used}): "
     if n_err > 0:
         header += f"FAIL ({n_err} errors, {n_warn} warnings) ==="
+    elif report.return_code != 0:
+        # 工具说失败就是失败,只是错误的格式没有认出来
+        header += f"FAIL (没有识别出具体错误, {n_warn} warnings) ==="
     else:
         header += f"WARN ({n_warn} warnings) ==="
 
@@ -370,9 +379,8 @@ def format_compile_report(report: CompileReport) -> str:
             out.append(f"    {i.message}")
         out.append("")
 
-    if not report.issues and report.raw_stderr:
-        # 没解析出结构化问题但返回码非零:输出原始 stderr
+    if n_err == 0 and report.return_code != 0:
         out.append("原始输出:")
-        out.append(report.raw_stderr[:1500])
+        out.append(report.raw_stderr[-1500:])
 
     return "\n".join(out).rstrip()

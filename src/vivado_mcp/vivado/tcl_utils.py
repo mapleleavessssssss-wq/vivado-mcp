@@ -25,8 +25,9 @@ _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*m")
 # Vivado 标识符白名单：字母、数字、下划线、点、冒号、连字符
 _SAFE_ID_RE = re.compile(r"^[a-zA-Z0-9_.:\-]+$")
 
-# 输出截断阈值（字符数）
+# 输出截断阈值（字符数）。头尾都留：报错原因、stderr、弹窗说明和仿真日志都附在末尾
 MAX_OUTPUT_CHARS = 50_000
+_TAIL_OUTPUT_CHARS = 10_000
 
 
 # --------------------------------------------------------------------------- #
@@ -45,11 +46,14 @@ class TclResult:
         """生成适合 MCP 返回的摘要文本，超长输出自动截断。"""
         text = self.output
         if len(text) > MAX_OUTPUT_CHARS:
+            head = MAX_OUTPUT_CHARS - _TAIL_OUTPUT_CHARS
             text = (
-                text[:MAX_OUTPUT_CHARS]
-                + f"\n\n... [输出已截断，共 {len(self.output)} 字符，"
-                f"显示前 {MAX_OUTPUT_CHARS} 字符。"
-                f"建议使用 -file 选项将完整输出写入文件] ..."
+                text[:head]
+                + f"\n\n... [输出已截断，共 {len(text)} 字符，"
+                f"中间省略 {len(text) - MAX_OUTPUT_CHARS} 字符，"
+                f"显示前 {head} 和最后 {_TAIL_OUTPUT_CHARS} 字符。"
+                "建议使用 -file 选项将完整输出写入文件] ...\n\n"
+                + text[-_TAIL_OUTPUT_CHARS:]
             )
         if self.is_error:
             return f"[ERROR] (rc={self.return_code})\n{text}"
@@ -76,12 +80,19 @@ def validate_identifier(value: str, param_name: str) -> str:
     Raises:
         ValueError: 标识符含非法字符。
     """
-    if not value or not _SAFE_ID_RE.match(value):
+    # 用 fullmatch：$ 会放过末尾的换行，拼进 Tcl 后一条命令会断成两条
+    if not value or not _SAFE_ID_RE.fullmatch(value):
         raise ValueError(
             f"参数 '{param_name}' 含非法字符: {value!r}。"
             f"仅允许字母、数字、下划线、点、冒号、连字符。"
         )
     return value
+
+
+def require_command(tcl_command: str) -> None:
+    """拒绝空命令。它没有意义，而旧版服务脚本收到空请求会断开连接。"""
+    if not tcl_command.strip():
+        raise ValueError("Tcl 命令是空的，没有发送给 Vivado。")
 
 
 def tcl_quote(value: str) -> str:
@@ -119,6 +130,11 @@ def generate_sentinel() -> str:
     return f"VMCP_{uuid.uuid4().hex[:12]}"
 
 
+def stderr_marker(sentinel: str) -> str:
+    """一条命令执行完后写到 stderr 的标记。"""
+    return f"<<<{sentinel}_STDERR>>>"
+
+
 def wrap_command(tcl_command: str, sentinel: str) -> str:
     """将用户 Tcl 命令包装为带 catch + sentinel 的完整命令。
 
@@ -142,10 +158,15 @@ def wrap_command(tcl_command: str, sentinel: str) -> str:
     # 关键：VMCP_ERR 行必须在 sentinel 之前输出，否则会被下一条命令读取（B1 修复）
     return (
         f'set __cmd [encoding convertfrom utf-8 '
-        f'[binary format H* {hex_encoded}]]\n'
+        f'[binary format H* "{hex_encoded}"]]\n'
         f'set __rc [catch {{uplevel #0 $__cmd}} __out __opts]\n'
+        # 顶层 return 的返回码是 2，但和 source 文件一样算正常结束；
+        # return -code error 的真实结果在 -code 里，仍是错误
+        f'if {{$__rc == 2}} {{ set __rc [dict get $__opts -code] }}\n'
         f'if {{$__rc == 0}} {{ puts $__out }}\n'
         f'if {{$__rc != 0}} {{ puts "VMCP_ERR: $__out" }}\n'
+        # stderr 是另一条管道，也写一个标记，读取方才知道哪些行属于这条命令
+        f'catch {{puts stderr "{stderr_marker(sentinel)}"; flush stderr}}\n'
         f'puts "<<<{sentinel}_RC=$__rc>>>"\n'
         f'flush stdout\n'
     )
@@ -153,7 +174,7 @@ def wrap_command(tcl_command: str, sentinel: str) -> str:
 
 def make_sentinel_pattern(sentinel: str) -> re.Pattern:
     """生成匹配哨兵行的正则模式。"""
-    return re.compile(rf"<<<{re.escape(sentinel)}_RC=(\d+)>>>")
+    return re.compile(rf"<<<{re.escape(sentinel)}_RC=(-?\d+)>>>")
 
 
 # --------------------------------------------------------------------------- #

@@ -63,6 +63,7 @@ class TestSetWaveZoom:
         mock_set.assert_called_once_with("C:/proj/wave.wcfg", 100, 200)
         assert "[OK]" in result
         assert "100~200" in result
+        assert "会丢掉没有保存的波形改动" in result
 
     @pytest.mark.asyncio
     async def test_explicit_wcfg_skips_resolve(self):
@@ -577,3 +578,24 @@ class TestHelpers:
 
         with pytest.raises(ValueError, match="花括号"):
             _build_signals_block(["/tb/x}evil"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("start", "end"), [(-1, 5), (0, float("inf")), (float("nan"), 5)])
+async def test_zoom_range_must_be_a_real_window(start, end):
+    from vivado_mcp.tools import wave_tools
+
+    result = await wave_tools.set_wave_zoom(start_ns=start, end_ns=end, ctx=_mock_context())
+    assert result.startswith("[ERROR] start_ns")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("low", "high"), [(5, 5), (10, -10), (0, float("nan"))])
+async def test_analog_range_must_be_ordered(low, high):
+    """min 不小于 max 时 Vivado 会收下,但画不出波形。"""
+    from vivado_mcp.tools import wave_tools
+
+    result = await wave_tools.set_wave_analog(
+        signals=["/tb/adc"], min=low, max=high, ctx=_mock_context()
+    )
+    assert "min 须小于 max" in result

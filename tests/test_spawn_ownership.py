@@ -1,8 +1,8 @@
 """spawn 之后连上的必须是自己启动的那个 Vivado。
 
-用户的 GUI 正忙时,握手探测会超时,MCP 误以为端口空着而启动第二个 Vivado。
-第二个绑不上端口,MCP 随后连到的是空闲下来的用户 GUI。此时若当成自己的,
-stop_session 会把用户的 Vivado 退出,未保存的工作全丢。
+检查端口时还空着,等新 Vivado 启动的几十秒里,用户自己也打开了一个并占了这个端口。
+MCP 启动的绑不上,随后连到的是用户的 GUI。此时若当成自己的,stop_session 会把
+用户的 Vivado 退出,未保存的工作全丢。
 """
 
 import asyncio
@@ -14,7 +14,7 @@ import pytest
 from tests.test_gui_session_robustness import FakeProc, FakeVivado
 from tests.test_probe_then_attach import _serve_length_prefix
 from vivado_mcp.tcl_scripts import QUERY_VIVADO_PROCESS
-from vivado_mcp.vivado.gui_session import GuiSession
+from vivado_mcp.vivado.gui_session import GuiSession, PortState
 from vivado_mcp.vivado.session_manager import SessionManager
 
 
@@ -46,6 +46,11 @@ def spawn(monkeypatch, tmp_path):
     kills: list = []
     monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **kw: kills.append(cmd))
     stops = []
+
+    async def port_was_free(*_args, **_kwargs):
+        return PortState.CLOSED
+
+    monkeypatch.setattr(GuiSession, "_try_attach_existing", port_was_free)
 
     async def start(fake: OwnedVivado, *, own: bool, explicit_port: bool = True):
         port, stop, _ = _serve_length_prefix(fake)

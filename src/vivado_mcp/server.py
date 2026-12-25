@@ -12,12 +12,14 @@ import asyncio
 import json
 import logging
 import os
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+import signal
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 
 from mcp.server import MCPServer
 
+from vivado_mcp import __version__
 from vivado_mcp import prompts as _prompts
 from vivado_mcp.config import find_vivado
 from vivado_mcp.vivado.session import VivadoSession
@@ -54,6 +56,39 @@ class AppContext:
     session_manager: SessionManager
 
 
+@contextmanager
+def _close_on_sigterm(manager: SessionManager) -> Iterator[None]:
+    """收到 SIGTERM 时先关掉自己启动的 Vivado,再按原来的方式结束进程。
+
+    SIGTERM 默认立刻结束进程,lifespan 的清理不会执行。客户端正常断开时也可能发它:
+    关掉 stdin 等约 2 秒,服务端还没退出就发 SIGTERM。Windows 没有对应的信号。
+    """
+    loop = asyncio.get_running_loop()
+    tasks: list[asyncio.Task] = []
+
+    async def close_and_exit() -> None:
+        try:
+            await manager.close_all()
+        finally:
+            loop.remove_signal_handler(signal.SIGTERM)
+            os.kill(os.getpid(), signal.SIGTERM)
+
+    def on_sigterm() -> None:
+        if not tasks:
+            tasks.append(loop.create_task(close_and_exit()))
+
+    installed = True
+    try:
+        loop.add_signal_handler(signal.SIGTERM, on_sigterm)
+    except (NotImplementedError, RuntimeError, ValueError):
+        installed = False  # Windows,或不在主线程里运行(例如测试)
+    try:
+        yield
+    finally:
+        if installed:
+            loop.remove_signal_handler(signal.SIGTERM)
+
+
 @asynccontextmanager
 async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
     """MCP 服务器生命周期管理。
@@ -73,16 +108,29 @@ async def app_lifespan(server: MCPServer) -> AsyncIterator[AppContext]:
 
     manager = SessionManager(vivado_path=vivado_path)
     _manager_ref = manager
-    try:
-        yield AppContext(session_manager=manager)
-    finally:
-        _manager_ref = None
-        await manager.close_all()
+    with _close_on_sigterm(manager):
+        try:
+            yield AppContext(session_manager=manager)
+        finally:
+            _manager_ref = None
+            await manager.close_all()
 
+
+# 客户端连接时交给 AI 的使用说明。每次对话都占上下文，只写不看就容易做错的事。
+_INSTRUCTIONS = """\
+操作 Vivado 前先 start_session，再用 run_tcl("open_project <绝对路径>") 打开工程。
+不确定下一步时调用 get_next_suggestion。
+只有报告、.xdc、.xpr、.vcd 文件时可以直接离线分析，不用启动 Vivado。
+生成比特流前先 check_bitstream_readiness；用户明确要求下载时才 program_device。
+找不到 Vivado 或启动失败时，请用户在终端运行 vivado-mcp doctor。
+工具返回里有[ERROR]时先按提示处理，不要原样重试。
+"""
 
 # 创建 MCPServer 实例
 mcp = MCPServer(
     "vivado-mcp",
+    version=__version__,
+    instructions=_INSTRUCTIONS,
     lifespan=app_lifespan,
 )
 

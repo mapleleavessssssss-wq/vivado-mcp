@@ -455,6 +455,23 @@ class TestCheckBitstreamReadinessNa:
 # ====================================================================== #
 
 
+# 2019.1 的时序报告头没有 Design State,阶段从布线状态判断
+_ROUTED = """\
+VMCP_TIMING_ROUTE:   # of logical nets.......................... :         100 :
+VMCP_TIMING_ROUTE:       # of nets not needing routing.......... :          40 :
+VMCP_TIMING_ROUTE:       # of routable nets..................... :          60 :
+VMCP_TIMING_ROUTE:           # of fully routed nets............. :          60 :
+VMCP_TIMING_ROUTE:       # of nets with routing errors.......... :           0 :
+"""
+_UNPLACED = """\
+VMCP_TIMING_ROUTE:   # of logical nets.......................... :         100 :
+VMCP_TIMING_ROUTE:       # of nets with no placed pins.......... :         100 :
+VMCP_TIMING_ROUTE:       # of nets not needing routing.......... :           0 :
+VMCP_TIMING_ROUTE:       # of routable nets..................... :           0 :
+VMCP_TIMING_ROUTE:       # of nets with routing errors.......... :           0 :
+"""
+
+
 class TestPreCommitSummaryNa:
     @pytest.mark.asyncio
     async def test_na_timing_marks_degraded(self, caplog):
@@ -505,6 +522,7 @@ class TestPreCommitSummaryNa:
             side_effect=[
                 _make_tcl_result(_PROJ_INFO),                                # 项目信息
                 _make_tcl_result(_load_fixture("sample_report_timing.txt")),  # 时序 OK
+                _make_tcl_result(_ROUTED),                                   # 已布线
                 _make_tcl_result(bad_util),                                  # 资源 → 格式不识别
                 _make_tcl_result("VMCP_DIAG:errors=0,critical_warnings=0,warnings=0"),
             ]
@@ -538,6 +556,7 @@ class TestPreCommitSummaryNa:
         session.execute = AsyncMock(side_effect=[
             _make_tcl_result(_PROJ_INFO),
             _make_tcl_result(_load_fixture("sample_report_timing.txt")),
+            _make_tcl_result(_ROUTED),
             _make_tcl_result(util),
             _make_tcl_result("VMCP_DIAG:errors=0,critical_warnings=0,warnings=0"),
         ])
@@ -555,6 +574,7 @@ class TestPreCommitSummaryNa:
         session.execute = AsyncMock(side_effect=[
             _make_tcl_result(_PROJ_INFO),
             _make_tcl_result(_with_check_timing("check_timing_2024_2.txt")),
+            _make_tcl_result(_ROUTED),
             _make_tcl_result(_load_fixture("sample_report_utilization.txt")),
             _make_tcl_result("VMCP_DIAG:errors=0,critical_warnings=0,warnings=0"),
         ])
@@ -573,6 +593,7 @@ class TestPreCommitSummaryNa:
             side_effect=[
                 _make_tcl_result(_PROJ_INFO),
                 _make_tcl_result(_load_fixture("sample_report_timing.txt")),
+                _make_tcl_result(_ROUTED),
                 _make_tcl_result(_load_fixture("sample_report_utilization.txt")),
                 _make_tcl_result("VMCP_DIAG:errors=0,critical_warnings=0,warnings=0"),
             ]
@@ -582,3 +603,50 @@ class TestPreCommitSummaryNa:
 
         assert "[READY]" in result
         assert "DEGRADED" not in result
+
+    async def _summary(self, *, proj=_PROJ_INFO, stage=_ROUTED, cw=0, impl_run="impl_1", run=""):
+        from vivado_mcp.tools.report_tools import get_pre_commit_summary
+
+        async def execute(tcl, timeout=0):
+            if "VMCP_PROJ_DONE" in tcl:
+                return _make_tcl_result(proj)
+            if "VMCP_POLL" in tcl:
+                return _make_tcl_result(f"VMCP_POLL|{run}|100%|")
+            if tcl.startswith("report_timing_summary"):
+                return _make_tcl_result(_load_fixture("sample_report_timing.txt"))
+            if "VMCP_TIMING_ROUTE" in tcl:
+                return _make_tcl_result(stage)
+            if tcl.startswith("report_utilization"):
+                return _make_tcl_result(_load_fixture("sample_report_utilization.txt"))
+            return _make_tcl_result(f"VMCP_DIAG:errors=0,critical_warnings={cw},warnings=0")
+
+        session = AsyncMock()
+        session.execute = execute
+        with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
+            return await get_pre_commit_summary(impl_run=impl_run, ctx=_mock_context())
+
+    @pytest.mark.parametrize(
+        ("stage", "reason"),
+        [(_UNPLACED, "时序来自 post-synth 阶段"), ("", "无法确认时序是不是布线后的结果")],
+    )
+    async def test_estimated_timing_is_not_ready(self, stage, reason):
+        """只跑完综合时的时序是估算值,以前照样判 READY。"""
+        result = await self._summary(stage=stage)
+        assert "[WARN]" in result
+        assert reason in result
+
+    @pytest.mark.parametrize(
+        ("cw", "verdict"), [(0, "READY"), (1, "WARN"), (4, "WARN"), (5, "BLOCK")]
+    )
+    async def test_cw_threshold_matches_bitstream_check(self, cw, verdict):
+        """和 check_bitstream_readiness 用同一个门槛,以前 1~5 条都是 READY。"""
+        assert f"[{verdict}]" in await self._summary(cw=cw)
+
+    async def test_other_run_shows_its_own_status(self):
+        """以前查 impl_2 时显示的是 impl_1 的状态。"""
+        result = await self._summary(
+            impl_run="impl_2", run="route_design Complete, Failed Nets!"
+        )
+        assert "实现: route_design Complete, Failed Nets!" in result
+        assert "impl_2 有网络没有布通" in result
+        assert "[BLOCK]" in result

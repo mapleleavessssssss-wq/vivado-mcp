@@ -14,14 +14,36 @@
 # --------------------------------------------------------------------------- #
 
 # --------------------------------------------------------------------------- #
-#  通用:列出项目 constrs_1 下所有 XDC 文件路径
+#  通用:当前生效的约束集和 run。工程可以有多套,Vivado 只用激活的那套,
+#  写死 constrs_1 / synth_1 / impl_1 会查到没在用的结果。取不到时退回默认名字。
+# --------------------------------------------------------------------------- #
+
+_ACTIVE_CONSTRS = """\
+if {[catch {current_fileset -constrset} __constrs] || $__constrs eq ""} {
+    set __constrs constrs_1
+}
+"""
+
+_ACTIVE_RUNS = """\
+if {[catch {current_run -quiet -synthesis} __synth_run] || $__synth_run eq ""} {
+    set __synth_run synth_1
+}
+if {[catch {current_run -quiet -implementation} __impl_run] || $__impl_run eq ""} {
+    set __impl_run impl_1
+}
+"""
+
+# --------------------------------------------------------------------------- #
+#  通用:列出项目当前生效的 XDC 文件路径(不含已禁用的文件)
 #  诊断工具多处共用,抽出避免重复
 # --------------------------------------------------------------------------- #
 
-LIST_PROJECT_XDC_FILES = (
-    'foreach __f [get_files -of_objects [get_filesets constrs_1] '
-    '-filter {FILE_TYPE == XDC}] { puts "VMCP_XDC_FILE:$__f" }'
-)
+LIST_PROJECT_XDC_FILES = _ACTIVE_CONSTRS + """\
+foreach __f [get_files -quiet -of_objects [get_filesets $__constrs] \
+        -filter {FILE_TYPE == XDC && IS_ENABLED}] {
+    puts "VMCP_XDC_FILE:$__f"
+}
+"""
 
 
 COUNT_WARNINGS = """\
@@ -43,6 +65,8 @@ if {{[file exists $__log]}} {{
     }}
     close $__fp
     puts "VMCP_DIAG:errors=$__err,critical_warnings=$__cw,warnings=$__w"
+    puts "VMCP_DIAG_LOG:[file mtime $__log]-[file size $__log]"
+    catch {{ puts "VMCP_DIAG_STATUS:[get_property STATUS [get_runs {run_name}]]" }}
 }} else {{
     puts "VMCP_DIAG:errors=-1,critical_warnings=-1,warnings=-1"
 }}
@@ -60,6 +84,35 @@ set __s [get_property STATUS $__r]
 set __p [get_property PROGRESS $__r]
 set __e [get_property STATS.ELAPSED $__r]
 puts "VMCP_POLL|$__s|$__p|$__e"
+"""
+
+# --------------------------------------------------------------------------- #
+#  列出全部实现 run 的策略、状态和 STATS.* 数值,用于对比多个 run。不打开设计。
+#  每个属性单独 catch:各版本的属性不完全一样,取不到就不输出,由 Python 显示为空。
+#  格式:VMCP_IMPL_RUN:<run> 后面跟若干 VMCP_IMPL_PROP:<属性>=<值>,最后 VMCP_IMPL_DONE;
+#  出错时输出 VMCP_IMPL_ERR:<原因>。
+#  无 Python 占位符,直接用单花括号。
+# --------------------------------------------------------------------------- #
+
+QUERY_IMPL_RUNS = """\
+if {[catch {current_project} __err]} {
+    puts "VMCP_IMPL_ERR:没有打开的工程"
+} elseif {[catch {get_runs -quiet -filter {IS_IMPLEMENTATION}} __runs]} {
+    puts "VMCP_IMPL_ERR:读取 run 列表失败: $__runs"
+} else {
+    foreach __r $__runs {
+        puts "VMCP_IMPL_RUN:$__r"
+        foreach __p {STRATEGY STATUS PARENT CONSTRSET PART NEEDS_REFRESH STATS.ELAPSED
+                STATS.WNS STATS.TNS STATS.WHS STATS.THS STATS.TPWS STATS.FAILED_NETS} {
+            if {![catch {get_property $__p $__r} __v]} { puts "VMCP_IMPL_PROP:$__p=$__v" }
+        }
+        # 源文件改过但还没重新综合时,过期标记可能只在综合 run 上
+        if {![catch {get_property NEEDS_REFRESH [get_runs [get_property PARENT $__r]]} __v]} {
+            puts "VMCP_IMPL_PROP:PARENT_NEEDS_REFRESH=$__v"
+        }
+    }
+    puts "VMCP_IMPL_DONE"
+}
 """
 
 # --------------------------------------------------------------------------- #
@@ -133,6 +186,7 @@ if {$__p ne ""} { catch { puts "VMCP_CURPROJ_DIR:[get_property DIRECTORY [curren
 # VMCP_PROC_SPAWN 回答"是哪次 spawn 启动的":环境变量在进程一启动就有,全局变量由
 # -source 的临时脚本设置,任一对上即可。用户自己开的 Vivado 两个都没有,输出为空。
 # 输出:VMCP_PROC_PID:<pid> / VMCP_PROC_CWD:<pwd> / VMCP_PROC_SPAWN:<标记,可为空>
+# / VMCP_PROC_VERSION:<版本,如 2019.1;查不到时没有这一行>
 QUERY_VIVADO_PROCESS = """\
 puts "VMCP_PROC_PID:[pid]"
 puts "VMCP_PROC_CWD:[pwd]"
@@ -141,20 +195,168 @@ foreach __v {::env(VMCP_SPAWN_TOKEN) ::VMCP_SPAWN_TOKEN} {
     if {[info exists $__v]} { lappend __spawn [set $__v] }
 }
 puts "VMCP_PROC_SPAWN:[join $__spawn { }]"
+catch { puts "VMCP_PROC_VERSION:[version -short]" }
 """
 
-# 从 JTAG 链上选要编程的 FPGA,结果放进 dev。调用前先设 __bit_part(比特流的器件型号,可为空)。
+# 打开 Hardware Manager。2019.1 及更早没有 open_hw_manager,命令叫 open_hw。
+# 不用 info commands 判断:Vivado 的命令可能用到时才加载。只有报"没有这个命令"才换,
+# 其他错误照常抛出。
+OPEN_HW_MANAGER = """\
+if {[catch {open_hw_manager} __err]} {
+    if {![string match "*invalid command name*open_hw_manager*" $__err]} { error $__err }
+    open_hw
+}
+"""
+
+# 连接 hw_server 并打开下载器。占位符 {url}、{target}(都已校验,可以裸拼),
+# {local} 为 1 表示本机地址:这时连不上服务器,可以自己启动 hw_server。
+# 用户可能已经在 Hardware Manager 里连好了:同一地址再 connect_hw_server 会报错(UG835),
+# 所以已有的连接和已打开的下载器直接沿用,也从不断开。
+# 服务器按 NAME 认(可能是"主机:端口",也可能只有主机名,这时再核对 SID 末尾的端口);
+# PORT 属性不能用,UG912 的示例里它不是 hw_server 的端口。
+# 连着多个服务器时只在指定的那个里找下载器,避免下载到别的板子。
+# 连接失败、找不到或打不开下载器时,在原来的错误后面补上检查步骤;
+# 下载器找到了、只是 target 写得不对时列出现有的,不补。
+# 结果:__get_devs 是列出所选下载器上器件的命令,供 SELECT_HW_DEVICE 使用。
+OPEN_HW_TARGET = """\
+set __url {{{url}}}
+set __pattern {{{target}}}
+set __mismatch 0
+set __server_failed 0
+if {{[catch {{
+    set __host $__url
+    set __port ""
+    regexp {{^(.*):([0-9]+)$}} $__url -> __host __port
+    set __srv ""
+    foreach __s [get_hw_servers -quiet] {{
+        set __name [get_property NAME $__s]
+        set __sid ""
+        catch {{ set __sid [get_property SID $__s] }}
+        if {{[string equal -nocase $__name $__url] || ([string equal -nocase $__name $__host]
+                && [string match "*:$__port" $__sid])}} {{
+            set __srv $__s
+            break
+        }}
+    }}
+    if {{$__srv eq ""}} {{
+        set __server_failed 1
+        connect_hw_server -url $__url
+        set __server_failed 0
+    }} else {{
+        puts "沿用已有的 hw_server 连接: $__name"
+        current_hw_server $__srv
+    }}
+    set __all [get_hw_targets]
+    set __found [get_hw_targets -quiet $__pattern]
+    if {{[llength [get_hw_servers -quiet]] > 1}} {{
+        set __all [get_hw_targets -quiet -of_objects [current_hw_server]]
+        set __keep [list]
+        foreach __t $__found {{
+            if {{[lsearch -exact $__all $__t] >= 0}} {{ lappend __keep $__t }}
+        }}
+        set __found $__keep
+    }}
+    if {{[llength $__found] == 0}} {{
+        if {{[llength $__all] > 0}} {{
+            set __mismatch 1
+            error "没有名字匹配 $__pattern 的下载器。现有的下载器: $__all"
+        }}
+        error "hw_server $__url 上没有下载器"
+    }}
+    set __tgt ""
+    set __others 0
+    foreach __t [get_hw_targets -quiet] {{
+        set __open 0
+        catch {{ set __open [get_property IS_OPENED $__t] }}
+        if {{![string is true -strict $__open]}} {{ continue }}
+        if {{$__tgt eq "" && [lsearch -exact $__found $__t] >= 0}} {{
+            set __tgt $__t
+        }} else {{
+            incr __others
+        }}
+    }}
+    if {{$__tgt eq ""}} {{
+        set __tgt [lindex $__found 0]
+        open_hw_target $__tgt
+    }} else {{
+        puts "沿用已打开的下载器: $__tgt"
+        current_hw_target $__tgt
+    }}
+    if {{[llength $__found] > 1}} {{
+        puts "找到 [llength $__found] 个下载器,使用 $__tgt。用 target 参数可以指定其他的: $__found"
+    }}
+}} __err]}} {{
+    if {{!$__mismatch}} {{
+        append __err "\n没有找到开发板。请检查：1. 板子已上电，USB 已插好；2. 下载线驱动已安装；"
+        append __err "3. 没有别的 Vivado 或 Hardware Manager 占着下载器。"
+        if {{$__server_failed && {local}}} {{
+            append __err "\n也可以手动运行 Vivado 自带的 hw_server，然后重试。"
+        }}
+    }}
+    error $__err
+}}
+# 还开着别的下载器时,get_hw_devices 可能把那边的器件也列出来
+set __get_devs {{get_hw_devices}}
+if {{$__others > 0}} {{ set __get_devs {{get_hw_devices -of_objects [current_hw_target]}} }}
+"""
+
+# 这次没有 .ltx 时,清掉器件上一次留下的探针文件设置,否则会拿旧探针去对新比特流。
+# 没有设置过就什么都不改;清不掉只提示,不影响下载。
+CLEAR_HW_PROBES = """\
+foreach __p {PROBES.FILE FULL_PROBES.FILE} {
+    if {[catch {get_property $__p $dev} __old] || $__old eq ""} { continue }
+    if {[catch {set_property $__p {} $dev} __err]} {
+        puts "\\[WARN\\] 器件上还留着旧的探针文件设置($__p: $__old),没有清掉: $__err"
+    } else {
+        puts "已清除旧的探针文件设置($__p: $__old)"
+    }
+}
+"""
+
+# 下载后核对调试核,接在 program_hw_devices 之后。占位符 {want}:.ltx 里的 ILA 个数。
+# 比特流这时已经下载成功,所以这里的任何失败都只提示,不能让整次调用变成失败。
+CHECK_HW_ILAS = """\
+if {{[catch {{
+    refresh_hw_device $dev
+    set __ilas [get_hw_ilas -quiet -of_objects $dev]
+    puts "检测到 [llength $__ilas] 个 ILA,探针文件里有 {want} 个"
+    foreach __i $__ilas {{
+        set __line "  $__i"
+        # 实例名在新版本里是 CELL_NAME,旧版本里是 INSTANCE_NAME
+        if {{![catch {{get_property CELL_NAME $__i}} __v]
+                || ![catch {{get_property INSTANCE_NAME $__i}} __v]}} {{
+            append __line "  实例: $__v"
+        }}
+        foreach {{__p __label}} {{CONTROL.DATA_DEPTH 深度 STATUS.CORE_STATUS 状态}} {{
+            if {{![catch {{get_property $__p $__i}} __v]}} {{ append __line "  $__label: $__v" }}
+        }}
+        puts $__line
+    }}
+    if {{[llength $__ilas] < {want}}} {{
+        puts "\\[WARN\\] 比特流已下载,但检测到的 ILA 比探针文件里少。常见原因:"
+        puts "  1. dbg_hub 的时钟没有跑起来(例如 MMCM 没有锁定,或 Zynq 的 PS 还没有启动)"
+        puts "  2. .ltx 和 .bit 不是同一次实现生成的"
+    }}
+}} __err]}} {{
+    puts "\\[WARN\\] 比特流已下载,但读取 ILA 失败: $__err"
+}}
+"""
+
+# 从 JTAG 链上选要编程的 FPGA,结果放进 dev。调用前先设 __bit_part(比特流的器件型号,可为空)
+# 和 __get_devs(列出器件的命令,OPEN_HW_TARGET 会设好)。
 # Zynq 链上还有 arm_dap,常排在第一个,不能编程。链上有多个 FPGA 时选型号与比特流一致的;
 # 都对不上就用第一个,由 Vivado 核对 IDCODE。
 # 器件名形如 xc7z020_1、xczu9_0,去掉序号后是比特流型号的开头;后面紧跟数字的不算,
-# 否则 xczu1 会匹配 xczu19eg。最后按名字重新取一次,保证 dev 是 hw_device 对象。
+# 否则 xczu1 会匹配 xczu19eg。最后按位置重新取一次,保证 dev 是 hw_device 对象。
 SELECT_HW_DEVICE = """\
 set __fpgas [list]
-foreach __d [get_hw_devices] {
+set __names [list]
+foreach __d [eval $__get_devs] {
+    lappend __names "$__d"
     if {![string match -nocase "arm_dap*" $__d]} { lappend __fpgas "$__d" }
 }
 if {[llength $__fpgas] == 0} {
-    error "JTAG 链上没有可编程的 FPGA。检测到的器件: [get_hw_devices]"
+    error "JTAG 链上没有可编程的 FPGA。检测到的器件: $__names"
 }
 set __name [lindex $__fpgas 0]
 foreach __d $__fpgas {
@@ -166,7 +368,7 @@ foreach __d $__fpgas {
         break
     }
 }
-set dev [lindex [get_hw_devices $__name] 0]
+set dev [lindex [eval $__get_devs] [lsearch -exact $__names $__name]]
 """
 
 # --------------------------------------------------------------------------- #
@@ -224,30 +426,6 @@ if {{[file exists $__log]}} {{
 """
 
 # --------------------------------------------------------------------------- #
-#  提取 XDC 中的 PACKAGE_PIN 约束
-#  自动读取项目 constrs_1 中所有 XDC 文件，过滤 PACKAGE_PIN 行
-#  格式：VMCP_XDC_PIN:文件路径|行号|引脚|端口
-# --------------------------------------------------------------------------- #
-
-EXTRACT_XDC_PACKAGE_PINS = """\
-set __xdc_files [get_files -of_objects [get_filesets constrs_1] -filter {{FILE_TYPE == XDC}}]
-foreach __xf $__xdc_files {{
-    set __fp [open $__xf r]
-    set __ln 0
-    while {{[gets $__fp __line] >= 0}} {{
-        incr __ln
-        set __re {{set_property\\s+PACKAGE_PIN\\s+(\\S+)\\s+\\[get_ports\\s+(.+?)\\]}}
-        if {{[regexp -nocase $__re $__line -> __pin __port]}} {{
-            set __port [string trim $__port "{{ }}"]
-            puts "VMCP_XDC_PIN:$__xf|$__ln|$__pin|$__port"
-        }}
-    }}
-    close $__fp
-}}
-puts "VMCP_XDC_PIN_DONE"
-"""
-
-# --------------------------------------------------------------------------- #
 #  Bitstream 前置检查：查询实现状态 + CRITICAL WARNING 计数 + 前 10 条样本
 # --------------------------------------------------------------------------- #
 
@@ -288,21 +466,114 @@ if {{$__ip eq ""}} {{
 
 # 注意: 下面两个脚本没有 Python 占位符,直接用单花括号 `{` `}`(不走 .format())。
 # 其他脚本(如 EXTRACT_ERRORS)因为要通过 .format(run_name=...) 传参,所以必须用双花括号转义。
-QUERY_DESIGN_STAGE = """\
+# $__fresh_run 或它依赖的综合 run 过期时输出 VMCP_RUN_STALE:<run>。
+# 属性取不到时什么都不输出,不能当成过期
+_REPORT_STALE = """\
+set __stale 0
+set __parent ""
+catch { set __parent [get_property PARENT [get_runs -quiet $__fresh_run]] }
+foreach __r [list $__fresh_run $__parent] {
+    if {$__r ne "" && ![catch {get_property NEEDS_REFRESH [get_runs $__r]} __v]
+        && [string is true -strict $__v]} {
+        set __stale 1
+    }
+}
+if {$__stale} { puts "VMCP_RUN_STALE:$__fresh_run" }
+"""
+
+
+def query_run_stale(run_name: str) -> str:
+    """源文件或约束在 run_name 跑完之后改过时,输出 VMCP_RUN_STALE:<run>。"""
+    return f"set __fresh_run {run_name}\n" + _REPORT_STALE
+
+
+# 读 $__check_run 目录里布线后自动生成的 DRC 和 methodology 报告,只读到汇总表为止。
+# 默认报告名是 <顶层>_drc_routed.rpt 和 <顶层>_methodology_drc_routed.rpt,后者也符合前者的
+# 通配,要排除。有多份时先用当前顶层的,没有再取最新的。Vivado 先写 <顶层>_routed.dcp 再生成报告,
+# 所以报告比它早就是旧的。
+# 输出:VMCP_CHECK_DIR:<目录>|<顶层>
+#       VMCP_CHECK_RPT:<DRC|Methodology>|<file|old|line|error>|<内容>
+_REPORT_CHECKS = """\
+catch {
+    set __check_dir [get_property DIRECTORY [get_runs $__check_run]]
+    set __check_top ""
+    catch {
+        set __check_top [get_property TOP [get_filesets [get_property SRCSET \\
+            [get_runs $__check_run]]]]
+    }
+    puts "VMCP_CHECK_DIR:$__check_dir|$__check_top"
+    set __routed_at 0
+    foreach __f [glob -nocomplain -directory $__check_dir *_routed.dcp] {
+        if {[file mtime $__f] > $__routed_at} { set __routed_at [file mtime $__f] }
+    }
+    foreach {__kind __suffix} {DRC _drc_routed.rpt Methodology _methodology_drc_routed.rpt} {
+        set __newest ""
+        foreach __f [glob -nocomplain -directory $__check_dir *$__suffix] {
+            if {$__kind eq "DRC" && [string match *_methodology_drc_routed.rpt $__f]} { continue }
+            if {$__newest eq "" || [file mtime $__f] > [file mtime $__newest]} { set __newest $__f }
+        }
+        # 目录里还有别的模块的报告时,用当前顶层的那份
+        set __own [file join $__check_dir $__check_top$__suffix]
+        if {$__check_top ne "" && [file exists $__own]} { set __newest $__own }
+        if {$__newest eq ""} { continue }
+        puts "VMCP_CHECK_RPT:$__kind|file|$__newest"
+        puts "VMCP_CHECK_RPT:$__kind|old|[expr {[file mtime $__newest] < $__routed_at}]"
+        if {[catch {
+            set __fp [open $__newest r]
+            set __in_summary 0
+            while {[gets $__fp __line] >= 0} {
+                set __line [string trim $__line]
+                if {[string match "Violations found:*" $__line]} { set __in_summary 1 }
+                if {!$__in_summary} { continue }
+                if {[string match "2. REPORT DETAILS*" $__line]} { break }
+                puts "VMCP_CHECK_RPT:$__kind|line|$__line"
+            }
+        } __err]} { puts "VMCP_CHECK_RPT:$__kind|error|$__err" }
+        catch { close $__fp }
+    }
+}
+"""
+
+
+def query_check_reports(run_name: str) -> str:
+    """读取 run_name 目录里布线后的 DRC 和 methodology 报告。"""
+    return f"set __check_run {run_name}\n" + _REPORT_CHECKS
+
+
+# 当前打开的设计正好是某个 run 时输出 VMCP_OPEN_RUN:<run>;自己取名的设计、DCP 不输出
+QUERY_OPEN_RUN = """\
+set __open_run ""
+if {![catch {current_design -quiet} __d] && $__d ne ""
+    && ![catch {get_runs -quiet $__d} __found] && $__found eq $__d} {
+    set __open_run $__d
+    puts "VMCP_OPEN_RUN:$__open_run"
+}
+"""
+
+# 时序来自当前打开的设计。它是另一个 run 时,要报告那个 run 的状态
+QUERY_DESIGN_STAGE = _ACTIVE_RUNS + QUERY_OPEN_RUN + """\
+if {$__open_run ne ""} {
+    if {![catch {get_property IS_SYNTHESIS [get_runs $__open_run]} __is_synth]
+        && [string is boolean -strict $__is_synth]} {
+        if {$__is_synth} { set __synth_run $__open_run } else { set __impl_run $__open_run }
+    }
+    set __fresh_run $__open_run
+""" + _REPORT_STALE + """\
+}
 set __synth_status ""
 set __impl_status ""
 set __stage "unknown"
-# 查询 synth_1 / impl_1 状态(优先考虑 current_project 里的 active run)
-if {[llength [get_runs -quiet synth_1]] > 0} {
-    set __synth_status [get_property STATUS [get_runs synth_1]]
+if {[llength [get_runs -quiet $__synth_run]] > 0} {
+    set __synth_status [get_property STATUS [get_runs $__synth_run]]
 }
-if {[llength [get_runs -quiet impl_1]] > 0} {
-    set __impl_status [get_property STATUS [get_runs impl_1]]
+if {[llength [get_runs -quiet $__impl_run]] > 0} {
+    set __impl_status [get_property STATUS [get_runs $__impl_run]]
 }
 # run 状态不能证明 current_design 的阶段（可能仍打开 synth 或另一个 DCP）。
 # 当前阶段由 Python 读取 report_timing_summary 的 Design State 报告头；这里
 # 仅提供 run 状态背景。没有报告头时必须保持 unknown。
 puts "VMCP_STAGE:stage=$__stage|synth_status=$__synth_status|impl_status=$__impl_status"
+puts "VMCP_STAGE_RUNS:$__synth_run|$__impl_run"
 if {[catch {report_route_status -return_string} __route_report]} {
     puts "VMCP_TIMING_ROUTE_ERROR:$__route_report"
 } else {
@@ -341,9 +612,11 @@ if {[catch {current_project} __proj]} {
         puts "VMCP_PROJ_FILE:source|$__ft|$__f"
     }
 
-    # XDC 约束文件
-    set __xdcs [get_files -quiet -of_objects [get_filesets constrs_1] \
-                -filter {FILE_TYPE == XDC}]
+    # 当前生效的 XDC 约束文件
+""" + _ACTIVE_CONSTRS + """\
+    set __xdcs [get_files -quiet -of_objects [get_filesets $__constrs] \
+                -filter {FILE_TYPE == XDC && IS_ENABLED}]
+    puts "VMCP_PROJ:constrs_set=$__constrs"
     puts "VMCP_PROJ:xdc_count=[llength $__xdcs]"
     foreach __f $__xdcs {
         puts "VMCP_PROJ_FILE:xdc|XDC|$__f"
@@ -383,15 +656,25 @@ if {[catch {current_project} __proj]} {
     }
 
     # Run 状态
-    if {[llength [get_runs -quiet synth_1]] > 0} {
-        puts "VMCP_PROJ:synth_status=[get_property STATUS [get_runs synth_1]]"
+""" + _ACTIVE_RUNS + """\
+    puts "VMCP_PROJ:synth_run=$__synth_run"
+    puts "VMCP_PROJ:impl_run=$__impl_run"
+    if {[llength [get_runs -quiet $__synth_run]] > 0} {
+        puts "VMCP_PROJ:synth_status=[get_property STATUS [get_runs $__synth_run]]"
     } else {
         puts "VMCP_PROJ:synth_status=No run"
     }
-    if {[llength [get_runs -quiet impl_1]] > 0} {
-        puts "VMCP_PROJ:impl_status=[get_property STATUS [get_runs impl_1]]"
+    if {[llength [get_runs -quiet $__impl_run]] > 0} {
+        puts "VMCP_PROJ:impl_status=[get_property STATUS [get_runs $__impl_run]]"
     } else {
         puts "VMCP_PROJ:impl_status=No run"
+    }
+    # 源文件或约束改过之后,Vivado 把旧结果标为 NEEDS_REFRESH(界面上显示 Out-of-date)
+    foreach {__run __key} [list $__synth_run synth_outdated $__impl_run impl_outdated] {
+        if {[llength [get_runs -quiet $__run]] > 0
+            && ![catch {get_property NEEDS_REFRESH [get_runs $__run]} __stale]} {
+            puts "VMCP_PROJ:$__key=$__stale"
+        }
     }
     puts "VMCP_PROJ_DONE"
 }
@@ -546,13 +829,15 @@ puts "VMCP_TAIL_DONE"
 # --------------------------------------------------------------------------- #
 #  Tail simulation fileset (sim_*) 下所有 xsim 子日志
 #  Vivado launch_simulation 走 .bat/.sh 子进程调 xvlog/xelab/xsim,真错误在
-#  <proj>.sim/<sim_fs>/<phase>/xsim/*.log,不进 runme.log。本脚本 glob 扫
-#  <sim_fs_dir>/*/xsim/*.log 并 tail 末尾 N 行。
+#  <proj>.sim/<sim_fs>/<phase>/xsim/*.log,不进 runme.log。<phase> 是 behav,
+#  或 synth/func、synth/timing、impl/func、impl/timing(多一层)。
+#  本脚本按修改时间从新到旧输出每个日志的末尾 N 行。
 #  格式:
 #    VMCP_SIM:sim_dir=<path>       —— fileset 目录
 #    VMCP_SIM:log_count=<N>        —— 命中的 log 数
 #    VMCP_SIM:error=fileset_not_found / dir_missing=1
 #    VMCP_SIM_LOG_START:<log_path>
+#    VMCP_SIM_LOG_TIME:<修改时间>
 #    VMCP_SIM_LOG_LINE:<原行号>|<文本>
 #    VMCP_SIM_LOG_END:<log_path>
 #    VMCP_SIM_DONE
@@ -569,10 +854,18 @@ if {{$__sim_fs eq ""}} {{
     set __sim_dir "[get_property DIRECTORY $__proj]/[get_property NAME $__proj].sim/$__sim_fs"
     puts "VMCP_SIM:sim_dir=$__sim_dir"
     if {{[file isdirectory $__sim_dir]}} {{
-        set __logs [glob -nocomplain "$__sim_dir/*/xsim/*.log"]
+        # 目录用 -directory 传,工程路径里有 [ ] 等字符时 glob 才不会当成通配符
+        set __logs [list]
+        foreach __log [glob -nocomplain -directory $__sim_dir */xsim/*.log */*/xsim/*.log] {{
+            if {{[catch {{file mtime $__log}} __mt]}} {{ set __mt 0 }}
+            lappend __logs [list $__mt $__log]
+        }}
         puts "VMCP_SIM:log_count=[llength $__logs]"
-        foreach __log $__logs {{
+        foreach __item [lsort -integer -decreasing -index 0 $__logs] {{
+            set __log [lindex $__item 1]
             puts "VMCP_SIM_LOG_START:$__log"
+            set __mt [clock format [lindex $__item 0] -format "%Y-%m-%d %H:%M:%S"]
+            puts "VMCP_SIM_LOG_TIME:$__mt"
             if {{[file exists $__log]}} {{
                 set __fp [open $__log r]
                 set __lines [list]
@@ -599,16 +892,36 @@ puts "VMCP_SIM_DONE"
 """
 
 
+# 仿真用到的 HDL 文件里最近修改的一个,用来判断日志是不是旧的。占位符 {run_name}。
+# 仿真文件集的 get_files 会带出设计源文件。查不到就不输出,不影响诊断。
+# 输出:VMCP_SIM_SRC:<修改时间,秒>|<路径>
+QUERY_SIM_SOURCES = """\
+catch {{
+    set __newest 0
+    set __newest_file ""
+    foreach __f [get_files -quiet -of_objects [get_filesets {run_name}] -filter {{IS_ENABLED}}] {{
+        if {{![regexp -nocase {{[.](v|vh|sv|svh|vhd|vhdl)$}} $__f]}} {{ continue }}
+        if {{![catch {{file mtime $__f}} __mt] && $__mt > $__newest}} {{
+            set __newest $__mt
+            set __newest_file $__f
+        }}
+    }}
+    if {{$__newest > 0}} {{ puts "VMCP_SIM_SRC:$__newest|$__newest_file" }}
+}}
+"""
+
+
 # --------------------------------------------------------------------------- #
 #  -scripts_only fallback:launch_simulation 在生成 .bat **之后**、spawn 之前
 #  炸时,xsim/*.log 一个都不生成,TAIL_SIM_LOGS 完全拍空。本脚本:
-#    1. 如 .bat 集合还没生成,触发 launch_simulation -scripts_only
-#    2. glob 出 compile/elaborate/simulate 三步的 .bat / .sh 路径
+#    1. 如 .bat 集合还没生成,触发 launch_simulation -scripts_only(只会生成行为仿真的)。
+#       只有综合后/实现后仿真的目录时不触发,免得拿行为仿真的结果冒充
+#    2. 取最近一次的 compile/elaborate/simulate 三步的 .bat / .sh 路径
 #  Python 那边拿到列表后,MCP 进程自己 spawn 这几个脚本,捕获 stderr,
 #  把 Vivado wrapper 吞掉的真错误暴露出来。
 #  格式:
 #    VMCP_BAT:sim_dir=<path>
-#    VMCP_BAT:scripts_only=already_present / ok / triggering
+#    VMCP_BAT:scripts_only=already_present / ok / triggering / not_behav
 #    VMCP_BAT:scripts_only_failed=<err>     (catch 到 launch_simulation 异常)
 #    VMCP_BAT:error=fileset_not_found / dir_missing=1
 #    VMCP_BAT_FILE:<step>|<ext>|<path>      (step ∈ compile/elaborate/simulate)
@@ -628,23 +941,37 @@ if {{$__sim_fs eq ""}} {{
         # Vivado layout 实际是 <sim_fs>/<phase>/xsim/<step>.{{bat,sh}}(三层),
         # 跟 TAIL_SIM_LOGS 的 *.log glob 一致。0.3.16 漏了 /xsim,导致 fallback
         # 永远 glob 空,触发 -scripts_only 但拿不到 .bat,被 0.3.17 实测打出。
-        set __existing [glob -nocomplain \\
-            "$__sim_dir/*/xsim/compile.bat" "$__sim_dir/*/xsim/compile.sh"]
-        if {{[llength $__existing] == 0}} {{
+        # 综合后/实现后仿真多一层:synth/func/xsim。
+        set __pats [list */xsim/compile.bat */xsim/compile.sh \\
+            */*/xsim/compile.bat */*/xsim/compile.sh]
+        set __existing [glob -nocomplain -directory $__sim_dir {{*}}$__pats]
+        if {{[llength $__existing] == 0 && ![file isdirectory "$__sim_dir/behav"]
+            && ([file isdirectory "$__sim_dir/synth"] || [file isdirectory "$__sim_dir/impl"])}} {{
+            puts "VMCP_BAT:scripts_only=not_behav"
+        }} elseif {{[llength $__existing] == 0}} {{
             puts "VMCP_BAT:scripts_only=triggering"
             if {{[catch {{launch_simulation -scripts_only -simset $__sim_fs}} __err]}} {{
                 puts "VMCP_BAT:scripts_only_failed=$__err"
             }} else {{
                 puts "VMCP_BAT:scripts_only=ok"
             }}
+            set __existing [glob -nocomplain -directory $__sim_dir {{*}}$__pats]
         }} else {{
             puts "VMCP_BAT:scripts_only=already_present"
         }}
+        # 几种仿真都有脚本时只取最近一次的
+        set __bat_dir ""
+        set __newest -1
+        foreach __f $__existing {{
+            if {{![catch {{file mtime $__f}} __mt] && $__mt > $__newest}} {{
+                set __newest $__mt
+                set __bat_dir [file dirname $__f]
+            }}
+        }}
         foreach __pat {{compile elaborate simulate}} {{
             foreach __ext {{bat sh}} {{
-                set __gp "$__sim_dir/*/xsim/$__pat.$__ext"
-                foreach __f [glob -nocomplain $__gp] {{
-                    puts "VMCP_BAT_FILE:$__pat|$__ext|$__f"
+                if {{$__bat_dir ne "" && [file exists "$__bat_dir/$__pat.$__ext"]}} {{
+                    puts "VMCP_BAT_FILE:$__pat|$__ext|$__bat_dir/$__pat.$__ext"
                 }}
             }}
         }}

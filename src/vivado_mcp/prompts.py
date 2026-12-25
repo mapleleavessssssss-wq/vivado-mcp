@@ -185,13 +185,65 @@ def debug_pcie() -> str:
     )
 
 
+# 原先写在 run_tcl 的说明里,每次对话都占用上下文;只有仿真时才用得到,所以放在这里。
+_XSIM_NOTES = r"""
+## XSim 命令注意事项
+来自实际使用，主要在 Vivado 2019.1 上测得，其他版本可能不同。标“不报错”的，执行后要自己检查结果。
+
+**查找和添加信号**
+1. 路径里有 `[0]` 时用花括号：`add_wave {/tb/gen_ch[0].u/sig}`。不加会报 `invalid command "0"`。
+2. `add_wave` 和 `get_objects` 不接受转义名（`{\u_dut/sig}`）。先 `current_scope /tb/u_dut`，再用短名 `add_wave sig`。
+3. `get_scopes` 一次只能查一个路径，多个路径用 `foreach` 逐个查。
+4. 有名字的 `if-generate` 块不是 scope，里面的 reg 没有可用的 `add_wave` 路径。
+5. 筛选总线不要用 `size > 1`：转义名的总线 size 可能是 1，会漏掉且不报错。改用 `regexp` 匹配 NAME 里的 `\[.*:.*\]`。
+6. `-filter` 字符串里不要写 `[$var]`：Tcl 会先执行它，后面的 `set_property RADIX` 随之失效且不报错。改用 `foreach` 加 `regexp` 筛选。
+
+**波形窗口**
+1. 分组要写 `-into`，否则信号加到顶层、分组是空的：`set g [add_wave_group sig_grp]; add_wave -into $g /tb/clk`。
+2. 清空波形只能用 `remove_wave [get_waves *]`，`-all`、`*`、`-of_objects` 都无效。
+3. 清除 marker：它保存在 `.wcfg` 的 `<wave_markers>` 里。磁盘文件没有 marker 时，先 `close_wave_config -force`，再 `open_wave_config C:/path/wave.wcfg` 重新加载。
+4. 查当前 wcfg 的路径用 `get_property FILE_PATH [current_wave_config]`，写成 `FILE_NAME` 会报 `[Common 17-54]`。
+
+**进制**
+1. `set_property RADIX` 的值必须小写。写 `DEC` 不报错，但会变回 `default`。
+2. `set_property RADIX` 实测只有 `dec` 和 `hex` 可用。`add_wave -radix` 可用 `default`、`dec`、`bin`、`oct`、`hex`、`unsigned`、`ascii`、`smag`。
+3. 有符号十进制叫 `dec`，不是 ModelSim 里的 `signed`。
+
+**模拟波形**
+优先用 `set_wave_analog`，它已处理下面前两点。自己写 Tcl 时：
+1. `get_waves` 按显示名查找（如 `y0[15:0]`，可用 `y0*`），传完整路径 `/tb/y0` 返回空。`set_wave_prop` 对空对象不报错，所以要先判断是否为空。
+2. 值必须写 `STYLE_ANALOG`。写 `ANALOG` 不报错，但不会显示成模拟波形。
+3. 上下限要贴近数据范围，太宽会压平，太窄会削顶。
+4. 设置后无法用 Tcl 读回（没有 `get_wave_prop`，`report_wave_props` 的输出也拿不到），要请用户看界面确认。
+5. 重新加载 wcfg 会丢掉模拟显示，所以先用 `set_wave_zoom` 定好时间范围，再设置模拟波形。
+
+```tcl
+set w [get_waves -quiet y0*]
+if {[llength $w]} {
+  set_wave_prop WaveformStyle STYLE_ANALOG $w
+  set_wave_prop AnalogMin -2048 $w
+  set_wave_prop AnalogMax 2047 $w
+  set_wave_prop AnalogInterpolation LINEAR $w
+  set_property HEIGHT 80 $w
+}
+```
+
+**运行和脚本**
+1. task 里的 `$finish` 会弹出 2 个 `Unable to Open File` 窗口，`run` 要等窗口关闭才返回。把 `$finish` 放到 initial 或 always 里。MCP 启动的 Vivado 会自动关掉这些窗口并在结果里说明；用户自己打开的，要用户手动关闭。
+2. `$display` 的内容不在 Tcl 返回值里。MCP 启动的图形界面执行含 `run`、`launch_simulation`、`relaunch_sim` 的命令时，结果末尾会附上日志的新增内容。`source` 的脚本里执行 `run` 时不会附上，要到 `list_sessions` 给出的 `startup_log` 里看。
+3. `xsim -tclbatch` 的脚本最后必须写 `quit`，否则执行完不会退出。
+4. Vivado 2019.1 的 Tcl 是 8.5，没有 `lmap`，用 `foreach` 加 `lappend`。
+5. `create_bd_port` 没有 `-freq_hz`：`set p [create_bd_port -dir I -type clk clk]; set_property CONFIG.FREQ_HZ 100000000 $p`。
+"""
+
+
 def simulation_bringup() -> str:
     """RTL 仿真从编译、展开到有限运行和判定的工作流。"""
     return _workflow_prompt(
         title="仿真 Bring-up",
         applies="建立或修复 Vivado/XSim behavioral simulation，定位 compile、elaborate、runtime 或 testbench 失败。",
         not_for="用仿真结果替代 post-route timing/CDC signoff，或没有 testbench 预期行为的开放式跑波形。",
-        tools=("get_project_info", "verilog_compile_check", "query_waveform", "safe_tcl", "run_tcl", "set_wave_zoom", "set_wave_analog"),
+        tools=("get_project_info", "verilog_compile_check", "get_critical_warnings", "query_waveform", "safe_tcl", "run_tcl", "set_wave_zoom", "set_wave_analog"),
         prerequisites=(
             "已有 VCD 时直接离线 `query_waveform(file_path=...)` 列出信号，不要求会话；需要重跑时用 `get_project_info` 核对 sim top/fileset、语言/define/include 和目标 simulator。",
             "明确测试目标、时钟/复位、输入激励、最大仿真时间、PASS/FAIL assertion 或 scoreboard，以及允许的 warning。",
@@ -201,13 +253,13 @@ def simulation_bringup() -> str:
             "Static baseline：先用 `verilog_compile_check` 做快速语法/编译检查，但把结果标为预检；外部编译器通过不等于 Vivado 文件集、elaboration 或 simulation 通过。",
             "Vivado compile/elaborate：用 `run_tcl` 检查 sim fileset/top 和 compile order，再执行 `launch_simulation -simset sim_1 -mode behavioral`。按首个真实错误分类为 source/order/define、elaboration、模型/库或 testbench，不预设为 RTL bug。",
             "Finite run：成功展开后在目标 XSim 中依次 `open_vcd`、`log_vcd` 选择已核对信号、有限 `run`、`close_vcd`；路径和 scope 经 `safe_tcl` 参数传入。缺失过去的事件需要同激励重跑，不能从当前值补造历史；保留 assertion/scoreboard 和完成标志。",
-            "Classify runtime：用 `query_waveform` 选择精确信号、start_time/end_time 和 max_events；时间为 VCD ticks，按 timescale 换算。通过 condition 的 equals/change/unknown/all_equals 查复位、X/Z 或握手；先读 initial_values，再读 events/matches。WDB/FST 不支持，截断或空 matches 均不能证明测试通过。",
+            "Classify runtime：先用 `get_critical_warnings(run_name=\"sim_1\")` 看有几条错误、第一个错误的时间和位置、有没有跑到 `$finish`；没有错误不等于测试通过。再用 `query_waveform` 选择精确信号、start_time/end_time 和 max_events；时间为 VCD ticks，按 timescale 换算。通过 condition 的 equals/change/unknown/all_equals 查复位、X/Z 或握手；先读 initial_values，再读 events/matches。WDB/FST 不支持，截断或空 matches 均不能证明测试通过。",
             "Stop/recover：卡住时只对当前 session 调用 `run_tcl(\"close_sim -force\")`，保留日志并记录最后仿真时间；不得结束机器上的全部 XSim 进程或影响其他工程。",
             "Re-measure：一次只修一类根因，重新 compile/elaborate 并运行同一 stimulus、seed 与时长；比较 assertion 数、完成标志、关键状态和仿真时间。",
         ),
         pass_condition="Vivado compile/elaboration 成功；仿真到达预定完成条件；必要 assertion/scoreboard 零失败，无 timeout、fatal 或未解释 X/Z。查询的 simulation_verdict=not_evaluated 不提供测试判定；只有 compile success 属于 FAIL/未完成。",
         domain_safety="不得删除 assertion、改变 seed/输入或缩短运行窗口来躲避失败。`close_sim -force` 仅针对当前 Vivado session；若无法证明停止范围，先请求用户处理。",
-    )
+    ) + _XSIM_NOTES
 
 
 def cdc_audit() -> str:
@@ -231,8 +283,8 @@ def ila_hardware_debug() -> str:
             "Probe plan：选择能区分假设的最小信号集，记录宽度、时钟域、触发表达式、depth 和采样时钟。跨域信号应在各自时钟域观察，不让 ILA 采样掩盖 CDC。",
             "Build impact：通过 `run_tcl` 检查/创建 debug core 和连接，仅按已批准计划修改；重新综合/实现后调用 `get_utilization_report` 与 `get_timing_report`，确认 ILA 未造成新的拥塞或违例。",
             "Artifact gate：调用 `check_bitstream_readiness` 后才 `generate_bitstream`。分别用 `parse_bit_header` 和 `parse_ltx` 核对器件、时间/来源及 probe，固定记录 bit/ltx/commit 三元组；任何一项不匹配即 BLOCKED。",
-            "Program gate：列出目标 hardware server/device 与 DNA/part 等可核对信息；用户明确确认后才调用 `program_device`。不得仅按列表第一个 target 编程。",
-            "Capture：通过 `run_tcl` 使用 Vivado hardware manager 命令选择明确的 device/ILA，配置触发、arm、等待和上传；每次采集记录触发配置、采样时钟、depth、bit/ltx 标识与环境条件。",
+            "Program gate：列出目标 hardware server/device 与 DNA/part 等可核对信息；用户明确确认后才调用 `program_device`，用 `probes_file` 指定配对的 .ltx，并核对返回的 ILA 列表。不得仅按列表第一个 target 编程。",
+            "Capture：通过 `run_tcl` 使用 Vivado hardware manager 命令（手动打开用 `open_hw_manager`，2019.1 及更早用 `open_hw`；关闭对应 `close_hw_manager` / `close_hw`）选择明确的 device/ILA，配置触发、arm、等待和上传；每次采集记录触发配置、采样时钟、depth、bit/ltx 标识与环境条件。",
             "Re-measure：根据一次采集只更新一个假设或探针计划。若两轮采集均不能区分假设，停止并说明缺少的可观测性，而不是不断扩大 probe 集。",
         ),
         pass_condition="实现与 post-route timing 通过；bitstream、LTX、器件和 commit 可证明配对；触发条件可重复命中；采集证据能支持或否定明确假设。成功下载但没有有效采集不算 PASS。",

@@ -1,24 +1,42 @@
 """XCI 文件解析器与对比算法。
 
-纯 Python 模块，不依赖 Vivado。解析 Xilinx IP .xci 文件（XML 格式），
-提取 IP 配置参数并支持两个 XCI 文件的差异对比。
+纯 Python 模块，不依赖 Vivado。解析 Xilinx IP .xci 文件，
+提取 IP 配置参数并支持两个 XCI 文件的差异对比。旧版 Vivado 写 XML，新版写 JSON，
+两种都支持，参数统一用 XML 里的名字，可以互相对比。
 
-XCI 结构关键路径：
+XML 结构关键路径：
   spirit:design / spirit:componentInstances / spirit:componentInstance
     ├─ spirit:instanceName → 实例名（如 "xdma_0"）
     ├─ spirit:componentRef  → vendor/library/name/version（即 VLNV）
     └─ spirit:configurableElementValues
          └─ spirit:configurableElementValue[@spirit:referenceId] → 参数值
+
+JSON 结构（schema 为 "xilinx.com:schema:json_instance:1.0"，按 GitHub 上的公开文件核对）：
+  ip_inst
+    ├─ xci_name            → 实例名
+    ├─ component_reference → "vendor:library:name:version"
+    └─ parameters
+         └─ component_parameters / model_parameters / project_parameters / runtime_parameters
+              └─ <参数名>: [{"value": "..."}]
 """
 
 from __future__ import annotations
 
+import json
 import os
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 
 # SPIRIT 命名空间
 _NS = {"spirit": "http://www.spiritconsortium.org/XMLSchema/SPIRIT/1685-2009"}
+
+# JSON 的参数分组 → XML 里 referenceId 的前缀
+_JSON_GROUPS = {
+    "component_parameters": "PARAM_VALUE",
+    "model_parameters": "MODELPARAM_VALUE",
+    "project_parameters": "PROJECT_PARAM",
+    "runtime_parameters": "RUNTIME_PARAM",
+}
 
 # 文件大小上限（10MB）
 _MAX_FILE_SIZE = 10 * 1024 * 1024
@@ -61,6 +79,8 @@ class XciCompareResult:
     diff_count: int
     diffs: list[XciParamDiff] = field(default_factory=list)
     all_params: list[tuple[str, str, str]] = field(default_factory=list)  # (name, val_a, val_b)
+    ip_a: str = ""  # IP 类型和版本,如 "xdma 4.1"
+    ip_b: str = ""
 
     def to_dict(self) -> dict:
         """转换为可 JSON 序列化的字典。"""
@@ -68,6 +88,8 @@ class XciCompareResult:
             "file_a": self.file_a,
             "file_b": self.file_b,
             "ip_match": self.ip_match,
+            "ip_a": self.ip_a,
+            "ip_b": self.ip_b,
             "identical_count": self.identical_count,
             "diff_count": self.diff_count,
             "diffs": [
@@ -95,6 +117,37 @@ def _simplify_param_name(ref_id: str) -> str:
     return ref_id
 
 
+def _parse_json_xci(file_path: str, text: str) -> XciConfig:
+    """解析 JSON 格式的 XCI。"""
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        raise ValueError(f"JSON 解析失败: {e}") from e
+    inst = data.get("ip_inst") if isinstance(data, dict) else None
+    if not isinstance(inst, dict):
+        raise ValueError("XCI 文件缺少 ip_inst 对象")
+
+    vlnv = str(inst.get("component_reference", "")).split(":")
+    params: dict[str, str] = {}
+    groups = inst.get("parameters")
+    for group, prefix in _JSON_GROUPS.items():
+        entries = groups.get(group) if isinstance(groups, dict) else None
+        for name, values in (entries.items() if isinstance(entries, dict) else ()):
+            # 每个参数是一个列表,元素里 value 之外的字段只说明来源和类型
+            shown = [
+                str(v.get("value", "")) if isinstance(v, dict) else str(v)
+                for v in (values if isinstance(values, list) else [values])
+            ]
+            params[f"{prefix}.{name}"] = ", ".join(shown)
+    return XciConfig(
+        file_path=file_path,
+        ip_name=vlnv[2] if len(vlnv) == 4 else "",
+        instance_name=str(inst.get("xci_name", "")),
+        ip_version=vlnv[3] if len(vlnv) == 4 else "",
+        params=params,
+    )
+
+
 def parse_xci(file_path: str) -> XciConfig:
     """解析单个 XCI 文件，提取 IP 配置参数。
 
@@ -120,6 +173,11 @@ def parse_xci(file_path: str) -> XciConfig:
 
     if not file_path.lower().endswith(".xci"):
         raise ValueError(f"文件扩展名不是 .xci: {file_path}")
+
+    with open(file_path, "rb") as f:
+        raw = f.read()
+    if raw.removeprefix(b"\xef\xbb\xbf").lstrip().startswith(b"{"):
+        return _parse_json_xci(file_path, raw.decode("utf-8-sig", errors="replace"))
 
     try:
         tree = ET.parse(file_path)
@@ -234,6 +292,8 @@ def compare_xci_configs(config_a: XciConfig, config_b: XciConfig) -> XciCompareR
         diff_count=len(diffs),
         diffs=diffs,
         all_params=all_params,
+        ip_a=f"{config_a.ip_name} {config_a.ip_version}",
+        ip_b=f"{config_b.ip_name} {config_b.ip_version}",
     )
 
 
@@ -254,12 +314,18 @@ def format_xci_compare(result: XciCompareResult, show_all: bool = False) -> str:
     lines.append("=== XCI 配置对比 ===")
     lines.append(f"文件 A: {result.file_a}")
     lines.append(f"文件 B: {result.file_b}")
-    lines.append(f"IP 类型匹配: {'是' if result.ip_match else '否（IP类型或版本不同）'}")
+    lines.append(
+        "IP 类型匹配: 是" if result.ip_match
+        else f"IP 类型匹配: 否（A 是 {result.ip_a}，B 是 {result.ip_b}）"
+    )
     lines.append(f"相同参数: {result.identical_count}, 差异参数: {result.diff_count}")
     lines.append("")
 
     if result.diff_count == 0 and not show_all:
-        lines.append("两个 XCI 文件的配置完全相同。")
+        lines.append(
+            "两个 XCI 文件的配置完全相同。" if result.ip_match
+            else "参数的值都相同，但 IP 类型或版本不同，两个文件不能互相替换。"
+        )
         return "\n".join(lines)
 
     if result.diffs:

@@ -98,7 +98,14 @@ def verify_io_placement(
     not_found_ports: list[XdcConstraint] = []
     mismatches: list[IoMismatch] = []
 
+    # 同一端口约束多次时 Vivado 只采用一条(先读到的被后面的覆盖),不能逐条比对。
+    # 实际引脚符合其中一条就算正确,都不符合时按最后一条报告
+    by_port: dict[str, list[XdcConstraint]] = {}
     for constraint in xdc_constraints:
+        by_port.setdefault(constraint.port, []).append(constraint)
+
+    for candidates in by_port.values():
+        constraint = candidates[-1]
         port_info = port_index.get(constraint.port)
 
         if port_info is None:
@@ -107,7 +114,7 @@ def verify_io_placement(
             continue
 
         # 引脚比较：不区分大小写
-        if port_info.package_pin.upper() == constraint.pin.upper():
+        if port_info.package_pin.upper() in {c.pin.upper() for c in candidates}:
             matched += 1
         else:
             is_gt = port_info.io_type == "GT"
@@ -127,7 +134,7 @@ def verify_io_placement(
             mismatched += 1
 
     return IoVerification(
-        total_constrained=len(xdc_constraints),
+        total_constrained=len(by_port),
         matched=matched,
         mismatched=mismatched,
         not_found=len(not_found_ports),
@@ -136,7 +143,9 @@ def verify_io_placement(
     )
 
 
-def format_io_verification(v: IoVerification, unread_files: Sequence[str] = ()) -> str:
+def format_io_verification(
+    v: IoVerification, unread_files: Sequence[str] = (), unchecked: Sequence[str] = (),
+) -> str:
     """将 IO 验证结果格式化为人类可读的文本。
 
     输出包含：
@@ -148,6 +157,7 @@ def format_io_verification(v: IoVerification, unread_files: Sequence[str] = ()) 
     Args:
         v: IoVerification 验证结果。
         unread_files: 读取失败的 XDC（路径和原因），其中的约束没有参与比对。
+        unchecked: 没看懂的引脚语句（文件名和行号），同样没有参与比对。
 
     Returns:
         格式化的文本报告。
@@ -178,9 +188,14 @@ def format_io_verification(v: IoVerification, unread_files: Sequence[str] = ()) 
         lines.append("-" * 60)
         lines.extend(f"  {item}" for item in unread_files)
         lines.append("")
+    if unchecked:
+        lines.append("没有核对的约束行（引脚或端口来自变量、循环或无法静态展开的写法）")
+        lines.append("-" * 60)
+        lines.extend(f"  {item}" for item in unchecked)
+        lines.append("")
 
     if not v.mismatches:
-        if v.not_found or unread_files:
+        if v.not_found or unread_files or unchecked:
             lines.append("已核对的端口没有发现引脚不匹配，但核对不完整，不能视为全部正确。")
         else:
             lines.append("所有约束端口的引脚分配均正确。")

@@ -20,7 +20,7 @@ _FAKE_VIVADO = r'''
 import re, sys
 command = ""
 for line in sys.stdin:
-    found = re.search(r"binary format H\* ([0-9a-f]*)", line)
+    found = re.search(r"binary format H\* .([0-9a-f]*)", line)
     if found:
         command = bytes.fromhex(found.group(1)).decode("utf-8")
         continue

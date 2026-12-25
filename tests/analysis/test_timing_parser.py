@@ -572,10 +572,48 @@ class TestAnalyzePath:
         # 建议要具体:MAX_FANOUT 或 report_high_fanout_nets
         assert "MAX_FANOUT" in advice or "fanout" in advice.lower()
 
-    def test_unknown_fallback(self, violating_paths: list[ViolatingPath]):
-        """路径 5(hold, slack=-0.080): 不命中任何规则 → UNKNOWN。"""
-        p = self._by_slack(violating_paths, -0.080)
-        tag, advice = analyze_path_pattern(p)
+    def test_hold_from_fixture(self, violating_paths: list[ViolatingPath]):
+        """路径 5(hold, slack=-0.080) → HOLD。"""
+        tag, advice = analyze_path_pattern(self._by_slack(violating_paths, -0.080))
+        assert tag == "HOLD"
+        assert "-delay_type min" in advice
+
+    @pytest.mark.parametrize("delays", [
+        {"route_delay": 9.0},                    # 以前是 HIGH_FANOUT
+        {"logic_delay": 9.0},                    # 以前是 LONG_COMBO
+        {"levels": 20},
+        {},
+    ])
+    def test_hold_never_gets_setup_advice(self, delays):
+        """hold 是数据到得太早。加流水线、减扇出、降频都没有用。"""
+        for stage in ("post-synth", "post-place", "post-route", "unknown"):
+            tag, advice = analyze_path_pattern(self._path(type="hold", **delays), stage)
+            assert tag == "HOLD"
+            assert "MAX_FANOUT" not in advice and "切一级" not in advice
+
+    def test_hold_advice_depends_on_stage(self):
+        path = self._path(type="hold")
+        for stage in ("post-synth", "post-place"):
+            early = analyze_path_pattern(path, stage)[1]
+            assert "只是估算" in early and "不用急着改" in early
+            assert "phys_opt_design" not in early
+        routed = analyze_path_pattern(path, "post-route")[1]
+        assert "估算" not in routed
+        steps = ["时钟偏斜", "约束", "重跑 `route_design`", "phys_opt_design -hold_fix"]
+        assert sorted(steps, key=routed.index) == steps
+        assert "先确认这是布线后的报告" in analyze_path_pattern(path)[1]
+
+    def test_hold_on_ports_and_between_clocks(self):
+        for start, end, option in (("din", "u/r_reg/D", "set_input_delay -min"),
+                                   ("u/r_reg/C", "dout", "set_output_delay -min")):
+            _, advice = analyze_path_pattern(
+                self._path(type="hold", startpoint=start, endpoint=end))
+            assert option in advice and "IOB" not in advice
+        _, advice = analyze_path_pattern(self._path(type="hold", end_clock="clk_b"))
+        assert "加流水线" not in advice and "route_design" in advice
+
+    def test_unknown_fallback(self):
+        tag, advice = analyze_path_pattern(self._path())
         assert tag == "UNKNOWN"
         # 兜底建议应该告诉用户怎么手动继续诊断
         assert "report_timing" in advice
@@ -680,7 +718,7 @@ class TestClockSkewPattern:
     def test_helpful_skew_is_not_blamed(self, path_type: str, skew: float):
         """偏斜方向对该检查有利时,再大也不是违例原因。"""
         tag, _ = analyze_path_pattern(self._path(type=path_type, clock_skew=skew))
-        assert tag == "HIGH_FANOUT"
+        assert tag == ("HOLD" if path_type == "hold" else "HIGH_FANOUT")
 
     @pytest.mark.parametrize("overrides", [
         # 报告里没有 Clock Path Skew 行时解析为 0
@@ -817,3 +855,69 @@ class TestFormatViolatingPaths:
         text = format_timing_report(r)
         assert "违例路径查询失败" in text
         assert "TimeoutError" in text
+
+
+_INF_PATH = """
+Slack:                    inf
+  Source:                 btn
+                            (input port)
+  Destination:            u_async/meta_reg/D
+  Path Group:             (none)
+  Data Path Delay:        9.999ns  (logic 9.000ns (90.0%)  route 0.999ns (10.0%))
+  Logic Levels:           30  (LUT6=30)
+"""
+
+
+class TestUnconstrainedPathBlock:
+    """没有约束的路径写作 "Slack:  inf"(字样见 2019.1 的 librdi_timing.dll)。
+
+    它没有 (MET)/(VIOLATED),以前会被并进前一条路径,把起止点和延迟换掉。
+    """
+
+    _REAL = """
+Slack (VIOLATED) :        -0.500ns  (required time - arrival time)
+  Source:                 u_a/src_reg/C
+                            (rising edge-triggered cell FDRE clocked by clk  {rise@0.000ns})
+  Destination:            u_a/dst_reg/D
+                            (rising edge-triggered cell FDRE clocked by clk  {rise@0.000ns})
+  Path Group:             clk
+  Data Path Delay:        3.000ns  (logic 1.000ns (33.3%)  route 2.000ns (66.7%))
+  Logic Levels:           2  (LUT2=2)
+"""
+
+    def test_summary_paths_keep_their_own_endpoints(self):
+        paths = parse_timing_summary(self._REAL + _INF_PATH).paths
+        assert [(p.source, p.destination, p.path_group) for p in paths] == [
+            ("u_a/src_reg/C", "u_a/dst_reg/D", "clk")
+        ]
+        assert paths[0].data_delay_ns == 3.0
+
+    def test_violating_path_keeps_its_own_delays(self):
+        raw = f"VMCP_PATH_START:type=setup\n{self._REAL}{_INF_PATH}VMCP_PATH_END:type=setup"
+        (path,) = parse_violating_paths(raw)
+        assert (path.logic_delay, path.route_delay, path.levels) == (1.0, 2.0, 2)
+
+
+class TestClockCrossingAdvice:
+    """同源时钟之间的违例是真实违例,不能建议直接设 false_path。"""
+
+    def _advice(self, start, end):
+        return analyze_path_pattern(ViolatingPath(
+            slack=-1.0, startpoint="a_reg/C", endpoint="b_reg/D", start_clock=start,
+            end_clock=end, logic_delay=1.0, route_delay=1.0, clock_skew=0.0, levels=1,
+            type="setup",
+        ))[1]
+
+    def test_relation_has_to_be_checked_first(self):
+        advice = self._advice("clk_a", "clk_b")
+        assert advice.index("report_clock_interaction") < advice.index("set_max_delay")
+        assert "不能设 `set_false_path`" in advice
+        assert "像是同一个 MMCM/PLL" not in advice
+
+    @pytest.mark.parametrize(("start", "end", "same"), [
+        ("clk_out1_clk_wiz_0", "clk_out2_clk_wiz_0", True),
+        ("clk_out1_clk_wiz_0", "clk_out1_clk_wiz_1", False),
+        ("clk_out1_clk_wiz_0", "sys_clk", False),
+    ])
+    def test_outputs_of_one_clock_wizard_are_pointed_out(self, start, end, same):
+        assert ("像是同一个 MMCM/PLL" in self._advice(start, end)) is same

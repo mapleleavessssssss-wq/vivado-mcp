@@ -26,7 +26,7 @@ async def compare_xci(
 ) -> str:
     """对比两个 XCI 文件的 IP 配置差异。
 
-    无需 Vivado 会话，直接读取 XML 文件对比参数。
+    无需 Vivado 会话，直接读取文件对比参数。旧版的 XML 和新版的 JSON 格式都支持。
     适用于版本对比、不同板卡间配置迁移验证、调试 IP 参数差异。
 
     Args:

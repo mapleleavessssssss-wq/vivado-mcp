@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -249,3 +250,18 @@ def test_xml_with_bom_keeps_specific_message(tmp_path):
     p.write_bytes(b'\xef\xbb\xbf<?xml version="1.0"?>\n<LTX></LTX>\n')
     with pytest.raises(ValueError, match="XML"):
         parse_ltx(str(p))
+
+
+def test_other_debug_cores_are_listed(tmp_path):
+    """ILA 之外的调试核(如 VIO)以前完全不出现。类型名没有真实样本,这里只验证不会漏掉。"""
+    core = {"name": "u_vio", "type": "SOME_CORE", "ipName": "vio", "pins": [
+        {"name": "probe_out0", "type": "DATA", "leftIndex": 7, "rightIndex": 0}
+    ]}
+    f = tmp_path / "a.ltx"
+    f.write_text(
+        json.dumps({"ltx_root": {"version": 4, "minor": 0, "ltx_data": [{"debug_cores": [core]}]}}),
+        encoding="utf-8",
+    )
+    text = format_ltx(parse_ltx(str(f)))
+    assert "--- 其他调试核(SOME_CORE): u_vio ---" in text
+    assert "probe_out0  [0:7] 宽=8" in text

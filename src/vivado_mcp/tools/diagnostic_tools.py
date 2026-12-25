@@ -4,12 +4,16 @@
 对比 XDC 约束与实际 IO 布局，帮助快速定位引脚映射等问题。
 """
 
+import asyncio
 import logging
+import re
 
 from mcp.server.mcpserver import Context
 
+from vivado_mcp.analysis import run_status
 from vivado_mcp.analysis.io_parser import parse_report_io
 from vivado_mcp.analysis.io_verifier import format_io_verification, verify_io_placement
+from vivado_mcp.analysis.sim_log_parser import format_sim_result, read_sim_log
 from vivado_mcp.analysis.verilog_compile_check import compile_check, format_compile_report
 from vivado_mcp.analysis.warning_parser import (
     BatStepResult,
@@ -26,10 +30,13 @@ from vivado_mcp.analysis.warning_parser import (
     parse_sim_logs_output,
     parse_tail_runme_output,
     scan_nonstandard_errors,
+    sim_kind,
 )
 from vivado_mcp.analysis.warning_snapshot import (
     diff_warnings,
     format_diff_report,
+    is_same_run,
+    load_previous_errors,
     load_snapshot,
     snapshot_cw,
 )
@@ -40,7 +47,7 @@ from vivado_mcp.analysis.xdc_auto_fixer import (
     plan_fixes,
 )
 from vivado_mcp.analysis.xdc_linter import format_lint_report, lint_xdc_files
-from vivado_mcp.analysis.xdc_parser import XdcConstraint, parse_xdc_file
+from vivado_mcp.analysis.xdc_parser import XdcConstraint, format_line_numbers, scan_xdc_file
 from vivado_mcp.server import _no_session, _require_session, mcp
 from vivado_mcp.tcl_scripts import (
     COUNT_WARNINGS,
@@ -48,16 +55,17 @@ from vivado_mcp.tcl_scripts import (
     EXTRACT_ERRORS,
     LAUNCH_SCRIPTS_AND_GLOB,
     LIST_PROJECT_XDC_FILES,
+    QUERY_SIM_SOURCES,
     QUERY_TARGET_SIMULATOR,
     RUN_BAT_STEP,
     TAIL_RUNME_LOG,
     TAIL_SIM_LOGS,
 )
-from vivado_mcp.vivado.tcl_utils import validate_identifier
+from vivado_mcp.vivado.tcl_utils import to_tcl_path, validate_identifier
 
 logger = logging.getLogger(__name__)
 
-# 轻量 Tcl:查当前项目目录,没打开项目时输出 NONE。快照路径解析会用到。
+# 轻量 Tcl:查当前工程目录,没打开工程时输出 NONE。快照路径解析会用到。
 _QUERY_PROJECT_DIR = (
     "if {[catch {current_project} __p]} { "
     'puts "VMCP_PROJDIR:NONE" '
@@ -68,11 +76,11 @@ _QUERY_PROJECT_DIR = (
 
 
 async def _get_project_dir(session) -> str | None:
-    """查当前项目目录;未打开项目或查询失败返回 None(走 fallback 路径)。"""
+    """查当前工程目录;未打开工程或查询失败返回 None(走 fallback 路径)。"""
     try:
         r = await session.execute(_QUERY_PROJECT_DIR, timeout=5.0)
     except Exception as e:
-        logger.warning("查询项目目录失败,快照将走 fallback: %s", e)
+        logger.warning("查询工程目录失败,快照将走 fallback: %s", e)
         return None
 
     for line in r.output.splitlines():
@@ -85,7 +93,7 @@ async def _get_project_dir(session) -> str | None:
 
 
 async def _fetch_project_xdc_paths(session) -> tuple[list[str] | None, str]:
-    """从当前 session 的项目里拉所有 XDC 约束文件路径。
+    """从当前 session 的工程里拉所有 XDC 约束文件路径。
 
     Returns:
         (paths, error_message) — 成功时 error_message 为空;
@@ -100,7 +108,7 @@ async def _fetch_project_xdc_paths(session) -> tuple[list[str] | None, str]:
         return None, (
             f"[ERROR] 获取 XDC 文件列表失败(rc={r.return_code}):\n"
             f"{r.output}\n"
-            "提示: 需要先打开项目(run_tcl 'open_project ...')"
+            "提示: 需要先打开工程(run_tcl 'open_project ...')"
         )
 
     paths = [
@@ -141,7 +149,7 @@ async def _scan_runme_nonstandard(
 
 
 async def _get_target_simulator(session) -> str | None:
-    """查当前项目 target_simulator;查询失败返回 None(按 XSim 继续,不阻断诊断)。"""
+    """查当前工程 target_simulator;查询失败返回 None(按 XSim 继续,不阻断诊断)。"""
     try:
         r = await session.execute(QUERY_TARGET_SIMULATOR, timeout=10.0)
     except Exception as e:
@@ -198,6 +206,16 @@ async def _run_sim_bat_fallback(session, run_name: str, tail_n: int) -> str:
             f"[ERROR] 找不到 fileset '{run_name}'。请确认 fileset 名(默认 sim_1)。"
         )
 
+    if scripts_only_status == "not_behav":
+        return (
+            "目录里只有综合后或实现后仿真,而且没有留下编译脚本。"
+            "自动生成的是行为仿真的脚本,结果不能说明这次失败的原因,所以没有运行。\n"
+            "可以先生成对应的脚本再查,例如综合后功能仿真:\n"
+            f"  run_tcl('launch_simulation -scripts_only -simset {run_name} "
+            "-mode post-synthesis -type functional')\n"
+            "实现后仿真把 -mode 换成 post-implementation,时序仿真把 -type 换成 timing。"
+        )
+
     if not bat_files:
         return format_bat_steps_section([], scripts_only_status, sim_dir)
 
@@ -233,8 +251,8 @@ async def _run_sim_bat_fallback(session, run_name: str, tail_n: int) -> str:
                 )
             )
             continue
-        # Vivado session 内 exec —— Tcl 模板里 bat_path 双引号包,正反斜杠都行
-        normalized = bat_path.replace("\\", "/")
+        # Tcl 模板里 bat_path 已有双引号,这里只要转义后的内容($、[ 等字符)
+        normalized = to_tcl_path(bat_path)[1:-1]
         try:
             r = await session.execute(
                 RUN_BAT_STEP.format(bat_path=normalized), timeout=180.0
@@ -271,6 +289,19 @@ async def _run_sim_bat_fallback(session, run_name: str, tail_n: int) -> str:
     return format_bat_steps_section(results, scripts_only_status, sim_dir)
 
 
+async def _summarize_simulation(sim_dir: str, logs: list, raw: str) -> tuple[str, bool]:
+    """读最近一次仿真的整份日志,返回 (结果说明, 有没有错误)。日志读不了时说明为空。"""
+    latest = sim_kind(sim_dir, logs[0].log_path)
+    paths = [log.log_path for log in logs if sim_kind(sim_dir, log.log_path) == latest]
+    try:
+        results = await asyncio.to_thread(lambda: [read_sim_log(path) for path in paths])
+    except OSError as e:
+        logger.warning("读不了完整的仿真日志,只看末尾: %s", e)
+        return "", False
+    m = re.search(r"^VMCP_SIM_SRC:(\d+)\|(.+)$", raw, re.M)
+    return format_sim_result(latest, results, (float(m[1]), m[2].strip()) if m else None)
+
+
 async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
     """诊断 simulation fileset(sim_*)失败:tail 所有 xsim 子日志 + 扫非标。
 
@@ -286,7 +317,9 @@ async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
     """
     try:
         out = await session.execute(
-            TAIL_SIM_LOGS.format(run_name=run_name, tail_n=tail_n), timeout=30.0
+            TAIL_SIM_LOGS.format(run_name=run_name, tail_n=tail_n)
+            + QUERY_SIM_SOURCES.format(run_name=run_name),
+            timeout=30.0,
         )
     except Exception as e:
         return f"[ERROR] 读取 simulation 日志失败: {e}"
@@ -319,7 +352,7 @@ async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
             return (
                 f"仿真目录: {sim_dir}\n"
                 f"当前 target_simulator={simulator}(非 XSim),本诊断仅覆盖 XSim "
-                "日志布局(*/xsim/*.log),拍空是预期而非故障。\n"
+                "的日志目录(*/xsim/*.log),所以没有找到日志，这不是故障。\n"
                 f"请手查 {sim_dir}/*/{sim_lc}/ 下的日志;\n"
                 f"另:第三方仿真器需先 compile_simlib -simulator {sim_lc} "
                 "-directory <libs> 编译仿真库,"
@@ -334,7 +367,7 @@ async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
         # 假阳性已返工),把 Vivado 吞掉的真错暴露出来。
         fallback = await _run_sim_bat_fallback(session, run_name, tail_n)
         reason = (
-            f"未找到 xsim 日志文件(预期 {sim_dir}/*/xsim/*.log)"
+            f"未找到 xsim 日志文件(在 {sim_dir} 下各仿真类型的 xsim 目录里找过)"
             if not logs
             else (
                 f"xsim 日志存在但 tail 区间全为空白({len(logs)} 个文件,视同未生成;"
@@ -344,11 +377,16 @@ async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
         return (
             f"仿真目录: {sim_dir}\n"
             f"{reason} —— "
-            "launch_simulation 可能在 spawn .bat 之前就炸了,走 scripts-only fallback:\n\n"
+            "仿真可能在启动编译脚本之前就失败了。下面改为直接运行编译脚本，查找原因:\n\n"
             f"{fallback}"
         )
 
     lines: list[str] = []
+    has_errors = False
+    if not non_xsim:
+        summary, has_errors = await _summarize_simulation(sim_dir, logs, out.output)
+        if summary:
+            lines.extend([summary, ""])
     lines.append(f"=== 仿真诊断: {run_name} ===")
     lines.append(f"仿真目录: {sim_dir}")
     if non_xsim:
@@ -358,15 +396,34 @@ async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
             f"⚠ 以下为 */xsim/ 下的陈旧 XSim 日志,当前 target_simulator="
             f"{simulator},本次失败的真日志请查 {sim_dir}/*/{sim_lc}/。"
         )
-    lines.append(f"扫描到 {len(logs)} 个日志文件")
+    lines.append(f"扫描到 {len(logs)} 个日志文件,按修改时间从新到旧排列")
+    kinds = list(dict.fromkeys(sim_kind(sim_dir, log.log_path) for log in logs))
+    if len(kinds) > 1:
+        lines.append(
+            f"[注意] 有 {len(kinds)} 种仿真的日志,最近一次是 {kinds[0]}。"
+            "看其他类型之前先核对修改时间,可能是以前留下的。"
+        )
     lines.append("")
 
-    total_nonstd = 0
+    total_nonstd = total_errors = 0
     for log in logs:
         basename = log.log_path.replace("\\", "/").rsplit("/", 1)[-1]
         errs = scan_nonstandard_errors(log.body, start_line=log.start_line)
         total_nonstd += len(errs)
-        lines.append(f"--- {basename} (tail {tail_n} 行) ---")
+        when = f", 修改时间 {log.modified}" if log.modified else ""
+        lines.append(
+            f"--- {sim_kind(sim_dir, log.log_path)}: {basename} (末尾 {tail_n} 行{when}) ---"
+        )
+        std_errs = [
+            (n, text.strip()) for n, text in enumerate(log.body.splitlines(), log.start_line + 1)
+            if text.lstrip().startswith("ERROR:")
+        ]
+        total_errors += len(std_errs)
+        if std_errs:
+            lines.append(f"  ERROR {len(std_errs)} 条:")
+            lines.extend(f"    第 {n} 行: {text}" for n, text in std_errs[:20])
+            if len(std_errs) > 20:
+                lines.append(f"    ... 其余 {len(std_errs) - 20} 条未列出")
         if errs:
             lines.append(f"  命中非标错误 {len(errs)} 条:")
             for e in errs:
@@ -381,9 +438,9 @@ async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
             lines.append("  (日志为空)")
         lines.append("")
 
-    if total_nonstd == 0:
+    if total_nonstd == 0 and total_errors == 0 and not has_errors:
         lines.append(
-            "ℹ 未在 tail 区间命中非标错误关键词。如果仿真确实失败,真错误可能在"
+            "ℹ 末尾这些行里没有找到错误。如果仿真确实失败,真错误可能在"
             "更早的日志区间 —— 加大 tail_n(如 tail_n=200)或手动打开日志查看。"
         )
         lines.append("")
@@ -416,18 +473,23 @@ async def get_critical_warnings(
        自动 tail ``runme.log`` 最后 N 行扫非标错误关键词(TclStackFree / segfault /
        FATAL 等不带 ERROR: 前缀的内部异常),解决"messageDb 显示干净但 run 实际
        崩了"的盲区。
-    2. ``sim_*`` simulation fileset:改去 tail ``<proj>.sim/<sim_fs>/*/xsim/*.log``
+    2. ``sim_*`` simulation fileset:改去 tail ``<proj>.sim/<sim_fs>/`` 下
+       行为、综合后、实现后仿真的 ``xsim/*.log``,标明仿真类型和修改时间
        (Vivado launch_simulation 的真错误位置,**不在** runme.log),扫非标
-       关键词,自动暴露 xvlog 未找到等子进程错误。
-    3. 任何 run:静默把本次 CW 列表写快照(存到项目目录 ``.vmcp/`` 下,
-       或 fallback 到 ``~/.claude/vivado-mcp/``)。启用 ``compare_with_last=True`` 时,
-       读上次快照与本次对比,报告消除/新增/仍存在的条目。CW 详情没读全、或日志里
-       没有任何 CW 而 run 又没有完成时,不写快照也不对比。(sim 模式不写快照)
+       关键词,自动暴露 xvlog 未找到等子进程错误。最近一次仿真会读完整份日志,
+       开头给出结果:错误条数、第一个错误的时间和位置、有没有跑到 $finish。
+       没有错误不等于测试通过。
+    3. 综合和实现:每次都把错误和严重警告存下来(工程目录的 ``.vmcp/``,不可写时存到
+       ``~/.claude/vivado-mcp/``)。启用 ``compare_with_last=True`` 时和上一次运行对比,
+       错误和严重警告分别报告消除/新增/仍存在的条目。详情没读全,或 run 没有完成
+       而日志里又没有错误时,不保存也不对比。
+
+    对比的是上一次**运行**,不是上一次查询:run 没有重跑过时会直接说明。
 
     Args:
         run_name: run / fileset 名称(如 ``synth_1`` / ``impl_1`` / ``sim_1``),
             默认 ``impl_1``。``sim_*`` 走 simulation 日志诊断路径。
-        compare_with_last: True 时追加一段与上次快照的差分报告(仅对综合/实现有效)。
+        compare_with_last: True 时追加一段与上一次运行的对比(仅对综合/实现有效)。
         tail_n: 非标错误扫描时每个日志 tail 的末尾行数,默认 50,范围 1~500。
             仿真模式适用于每个 xsim 子日志。
         session_id: 目标会话 ID。
@@ -459,13 +521,13 @@ async def get_critical_warnings(
     except Exception as e:
         return f"[ERROR] 读取警告计数失败: {e}"
 
-    # Tcl 报错(run 不存在/无项目打开)时透传原始错误,不要落进 -1 分支
-    # 误报"未找到 runme.log"——那会把 AI 引向"去跑 run"而不是"先开项目"
+    # Tcl 报错(run 不存在/无工程打开)时透传原始错误,不要落进 -1 分支
+    # 误报"未找到 runme.log"——那会把 AI 引向"去跑 run"而不是"先开工程"
     if count_result.is_error:
         return (
             f"[ERROR] 读取警告计数失败(rc={count_result.return_code}):\n"
             f"{count_result.output[:200]}\n"
-            "提示: 请确认项目已打开且 run 名正确(run_tcl 'get_runs' 可列出)。"
+            "提示: 请确认工程已打开且 run 名正确(run_tcl 'get_runs' 可列出)。"
         )
 
     errors, cw_count, w_count = parse_diag_counts(count_result.output)
@@ -473,13 +535,26 @@ async def get_critical_warnings(
     if cw_count == -1:
         return "[ERROR] 未找到 runme.log，请确认 run 已执行过。"
 
+    # 日志的修改时间和大小,用来判断 run 有没有重跑过
+    log_id = next(
+        (ln[len("VMCP_DIAG_LOG:"):].strip() for ln in count_result.output.splitlines()
+         if ln.startswith("VMCP_DIAG_LOG:")),
+        "",
+    )
+    status = next(
+        (ln[len("VMCP_DIAG_STATUS:"):].strip() for ln in count_result.output.splitlines()
+         if ln.startswith("VMCP_DIAG_STATUS:")),
+        "",
+    )
+
     # 第二步：按需提取详情(ERROR 优先,CW 次之)
     # 即使 cw_count == 0 也要把 cw_list(空) 写快照,下次才能识别"全部消除"
     error_groups = []
     cw_groups = []
     cw_list = []
+    err_list = []
     notes: list[str] = []  # 详情没读全等情况,附在主报告后
-    not_comparable = ""  # 非空时说明为什么本次 CW 列表不能当快照或参与差分
+    not_comparable = ""  # 非空时说明为什么本次结果不能存成快照,也不能参与对比
 
     if errors > 0:
         try:
@@ -489,10 +564,11 @@ async def get_critical_warnings(
             err_list = parse_errors(err_result.output)
             error_groups = group_warnings(err_list)
             if err_result.is_error or len(err_list) != errors:
-                notes.append(
-                    f"ERROR 详情未读全: 日志中有 {errors} 条,只提取到 {len(err_list)} 条"
+                not_comparable = (
+                    f"错误详情未读全: 日志中有 {errors} 条,只提取到 {len(err_list)} 条"
                     f"(rc={err_result.return_code})。"
                 )
+                notes.append(not_comparable)
         except Exception as e:
             return f"[ERROR] 提取 ERROR 详情失败: {e}"
 
@@ -506,7 +582,7 @@ async def get_critical_warnings(
             # 计数和提取逐行匹配同一个日志,条数不同就是没读全(或日志正在变化)
             if cw_result.is_error or len(cw_list) != cw_count:
                 not_comparable = (
-                    f"CRITICAL WARNING 详情未读全: 日志中有 {cw_count} 条,"
+                    f"严重警告详情未读全: 日志中有 {cw_count} 条,"
                     f"只提取到 {len(cw_list)} 条(rc={cw_result.return_code})。"
                 )
                 notes.append(not_comparable)
@@ -522,13 +598,12 @@ async def get_critical_warnings(
         error_groups=error_groups,
     )
 
-    # 查项目目录,失败走 fallback
+    # 查工程目录,失败走 fallback
     project_dir = await _get_project_dir(session)
 
     # 第四步:errors=0 且 cw=0 时,tail runme.log 兜底扫非标错误
     # 解决 0.3.13 实战发现的"中文路径 TclStackFree → messageDb 看不见"漏报
     nonstandard_section = ""
-    status = ""
     run_failed = False
     if errors == 0 and cw_count == 0:
         status, nonstandard_section = await _scan_runme_nonstandard(
@@ -538,24 +613,39 @@ async def get_critical_warnings(
         run_failed = "ERROR" in status.upper() or "ABORT" in status.upper()
         if not run_failed:
             nonstandard_section = ""
-        # 失败、仍在运行或状态未知的 run,日志可能还没走到会报 CW 的阶段
-        if run_failed or "COMPLETE" not in status.upper():
-            not_comparable = (
-                f"run 状态为 {status or '未知'},日志中没有 CW 不代表问题已修复。"
-            )
+
+    # 失败、仍在运行或状态未知的 run,日志可能还没走到会报严重警告的阶段。
+    # 日志里有 ERROR 时例外:错误本身就是要对比的内容,由结论说明这次没有完成
+    finished = "COMPLETE" in status.upper()
+    if not finished and (
+        (status and (errors == 0 or run_status.is_running(status)))
+        or (errors == 0 and cw_count == 0)
+    ):
+        not_comparable = not_comparable or (
+            f"run 状态为 {status or '未知'},还没有正常完成,日志不全,条数变少不代表问题已修复。"
+        )
+    # 有严重警告但读不到状态时照常对比
+    complete = finished or (not status and errors == 0)
 
     # 读上次快照要在覆盖前;列表不完整时两件事都不做,免得把好的基线覆盖掉
     prev_report, prev_cws = (None, [])
+    prev_errors, prev_complete = None, True
+    same_run = False
     if not not_comparable:
         if compare_with_last and project_dir:
-            prev_report, prev_cws = load_snapshot(run_name, project_dir)
+            prev_report, prev_cws = load_snapshot(run_name, project_dir, log_id)
+            prev_errors, prev_complete = load_previous_errors(run_name, project_dir, log_id)
+            same_run = is_same_run(run_name, project_dir, log_id)
 
         # 写本次快照(失败只警告,不打断主流程 —— 按铁律 1.4 要打印具体原因)
         try:
-            snapshot_cw(report, cw_list, run_name, project_dir)
+            snapshot_cw(
+                report, cw_list, run_name, project_dir, log_id,
+                raw_errors=err_list, complete=complete,
+            )
         except (OSError, PermissionError, ValueError) as e:
             logger.warning(
-                "保存 CW 快照失败(run=%s, project_dir=%s): %s",
+                "保存快照失败(run=%s, project_dir=%s): %s",
                 run_name,
                 project_dir,
                 e,
@@ -566,7 +656,7 @@ async def get_critical_warnings(
         if nonstandard_section:
             main = (
                 f"诊断概览: errors=0, critical_warnings=0, warnings={w_count}\n"
-                f"!! Vivado messageDb 显示无 ERROR/CW,但日志末尾发现非标错误 !!\n\n"
+                f"!! 没有标准格式的错误，但日志末尾有异常信息 !!\n\n"
                 + nonstandard_section
             )
         elif run_failed:
@@ -587,33 +677,46 @@ async def get_critical_warnings(
     if notes:
         main += "\n\n" + "\n".join(f"[WARN] {note}" for note in notes)
 
-    # 第六步:追加差分报告(仅当 compare_with_last 启用)
+    # 第六步:追加对比(仅当 compare_with_last 启用)
     if compare_with_last:
         if not_comparable:
             return (
                 main
-                + "\n\n=== CW 差分报告 ===\n"
-                f"本次不对比,上次快照保留不变: {not_comparable}"
+                + "\n\n=== 与上一次运行的对比 ===\n"
+                f"本次不对比,上次的结果保留不变: {not_comparable}"
             )
         if not project_dir:
             return (
                 main
-                + "\n\n=== CW 差分报告 ===\n"
-                "未能读取工程目录,无法确认上次快照属于当前工程,本次不对比。"
+                + "\n\n=== 与上一次运行的对比 ===\n"
+                "没能读取工程目录,无法确认上次的结果属于当前工程,本次不对比。"
+            )
+        if prev_report is None and same_run:
+            return (
+                main
+                + "\n\n=== 与上一次运行的对比 ===\n"
+                f"{run_name} 从上次查询之后没有重新运行,日志没有变化,本次不对比。"
+                "重新运行之后再查,才能看出修改是否有效。"
             )
         if prev_report is None:
             return (
                 main
-                + "\n\n=== CW 差分报告 ===\n"
-                "无上次快照,本次作为基线已保存。下次再调带 compare_with_last=True "
-                "就能看到修复效果了。"
+                + "\n\n=== 与上一次运行的对比 ===\n"
+                "没有上一次的结果，本次已保存，下次运行后可以对比。"
             )
-        diff = diff_warnings(prev_cws, cw_list)
-        caveat = (
-            f"[WARN] 本次日志有 {errors} 条 ERROR,run 可能提前中止;CW 变少不一定是修复生效。\n"
-            if errors > 0 else ""
+        error_diff, errors_note = None, ""
+        if prev_errors is not None:
+            error_diff = diff_warnings(prev_errors, err_list)
+        else:
+            errors_note = (
+                f"上次的记录里没有保存错误内容,不能逐条对比。上次 {prev_report.errors} 条,"
+                f"这次 {errors} 条。" if prev_report.errors
+                else f"上次没有记录错误,不能对比。这次 {errors} 条。"
+            )
+        return main + "\n\n" + format_diff_report(
+            diff_warnings(prev_cws, cw_list), error_diff,
+            errors_note=errors_note, complete=complete, prev_complete=prev_complete,
         )
-        return main + "\n\n" + caveat + format_diff_report(diff)
 
     return main
 
@@ -625,7 +728,7 @@ async def verify_io_placement_tool(
 ) -> str:
     """验证 IO 引脚分配：比对 XDC 约束与实际布局。
 
-    自动读取项目 XDC 文件中的 PACKAGE_PIN 约束（**支持 -dict 和传统两种语法**），
+    自动读取工程 XDC 文件中的 PACKAGE_PIN 约束（**支持 -dict 和传统两种语法**），
     与 report_io 的实际分配结果对比，发现 GT 引脚交叉等严重错误。
 
     GT 端口不匹配标记为 CRITICAL，GPIO 端口标记为 WARNING。
@@ -644,23 +747,34 @@ async def verify_io_placement_tool(
         return err
 
     if not xdc_paths:
-        return "项目未添加任何 XDC 约束文件。"
+        return "工程未添加任何 XDC 约束文件。"
 
     xdc_constraints: list[XdcConstraint] = []
     read_errors: list[str] = []
+    unchecked: list[str] = []
     for xdc_path in xdc_paths:
         try:
-            xdc_constraints.extend(parse_xdc_file(xdc_path))
+            found, unclear = scan_xdc_file(xdc_path)
         except (FileNotFoundError, OSError) as e:
             read_errors.append(f"{xdc_path}: {e}")
+            continue
+        xdc_constraints.extend(found)
+        if unclear:
+            unchecked.append(f"{xdc_path}: 第 {format_line_numbers(unclear)} 行")
 
     if not xdc_constraints:
         msg = (
-            "XDC 文件中未找到任何 PACKAGE_PIN 约束（已支持 -dict 和传统两种语法）。\n"
+            "XDC 文件中没有能核对的 PACKAGE_PIN 约束。\n"
             f"已扫描文件: {len(xdc_paths)} 个"
         )
         if read_errors:
             msg += "\n读取失败:\n" + "\n".join(f"  {item}" for item in read_errors)
+        if unchecked:
+            msg += (
+                "\n以下行设置了引脚,但来自变量、循环或无法静态展开的写法,没有核对:\n"
+                + "\n".join(f"  {item}" for item in unchecked)
+                + "\n请用 run_tcl('report_io -return_string') 直接查看实际分配。"
+            )
         return msg
 
     # 第二步：获取 report_io
@@ -685,7 +799,7 @@ async def verify_io_placement_tool(
 
     # 第三步：对比验证
     verification = verify_io_placement(xdc_constraints, io_report)
-    return format_io_verification(verification, read_errors)
+    return format_io_verification(verification, read_errors, unchecked)
 
 
 @mcp.tool()
@@ -703,11 +817,12 @@ async def xdc_lint(
     - CLOCK_NO_PERIOD:create_clock 缺 -period
     - PIN_CONFLICT_CROSS_FILE:多个 XDC 文件间的引脚冲突
     - COMMENT_NO_SEMICOLON:行尾注释前缺分号,Tcl 会把注释当成命令参数
+    - NOT_CHECKED:引脚来自变量、foreach 循环等,列出没有检查的行号,此时结论不会是 PASS
     - IOSTANDARD_UNRESOLVED:写法无法静态展开,不能确认端口是否已设 IOSTANDARD(仅提示)
 
     Args:
-        xdc_paths: 要检查的 XDC 文件路径列表。若不传,则从当前 session 的项目里
-            自动抓取所有 constrs_1 下的 XDC 文件。
+        xdc_paths: 要检查的 XDC 文件路径列表。若不传,则从当前 session 的工程里
+            自动抓取当前约束集里所有启用的 XDC 文件。
         session_id: 目标会话 ID(仅在不传 xdc_paths 时使用)。
     """
     # 路径来源:显式传入 > 从 session 拉取
@@ -716,7 +831,7 @@ async def xdc_lint(
         if not session:
             return (
                 "[ERROR] 未传 xdc_paths,且没有可用会话。"
-                "请传 xdc_paths=['xxx.xdc',...] 或先 start_session + 打开项目。\n"
+                "请传 xdc_paths=['xxx.xdc',...] 或先 start_session + 打开工程。\n"
                 + _no_session(ctx, session_id)
             )
         xdc_paths, err = await _fetch_project_xdc_paths(session)
@@ -724,7 +839,7 @@ async def xdc_lint(
             return err
 
     if not xdc_paths:
-        return "项目未添加任何 XDC 约束文件,没什么可检查的。"
+        return "工程未添加任何 XDC 约束文件,没什么可检查的。"
 
     report = lint_xdc_files(list(xdc_paths))
     return format_lint_report(report)
@@ -747,14 +862,16 @@ async def xdc_auto_fix(
 
     **只修**这两类问题(其他需要人工判断):
     - MISSING_IOSTANDARD —— 在 PACKAGE_PIN 行之后插入 IOSTANDARD 语句
-    - CLOCK_NO_PERIOD    —— 仅当 board 已知时补 -period;未知板跳过
+    - CLOCK_NO_PERIOD    —— 仅当 board 已知,且时钟端口绑在该板的板载时钟引脚上时补 -period;
+      其他时钟(如以太网接收时钟)的频率推不出来,列为手动处理
 
     **绝对不碰**:
     - PIN_CONFLICT / DUPLICATE_PORT / PIN_CONFLICT_CROSS_FILE(冲突问题必须人改)
     - IOSTANDARD_UNRESOLVED 的端口(可能已经设过,补默认值会覆盖真实电平)
+    - 差分对(要用 LVDS_25 这类差分标准)和高速收发器引脚(不需要 IOSTANDARD)
 
     Args:
-        xdc_paths: XDC 文件路径列表。不传则从当前 session 的项目里抓。
+        xdc_paths: XDC 文件路径列表。不传则从当前 session 的工程里抓。
         board: 板卡名,影响默认 IOSTANDARD 和时钟周期。支持:
             basys3 / nexys-a7 / arty-a7 / zybo / kc705。留空用 LVCMOS33 兜底。
         dry_run: True(默认)只输出补丁预览不改文件;False 实际写回。
@@ -774,7 +891,7 @@ async def xdc_auto_fix(
         if not session:
             return (
                 "[ERROR] 未传 xdc_paths,且没有可用会话。"
-                "请传 xdc_paths=['xxx.xdc',...] 或先 start_session + 打开项目。\n"
+                "请传 xdc_paths=['xxx.xdc',...] 或先 start_session + 打开工程。\n"
                 + _no_session(ctx, session_id)
             )
         xdc_paths, err = await _fetch_project_xdc_paths(session)
@@ -782,7 +899,7 @@ async def xdc_auto_fix(
             return err
 
     if not xdc_paths:
-        return "项目未添加任何 XDC 约束文件,没什么可修的。"
+        return "工程未添加任何 XDC 约束文件,没什么可修的。"
 
     plan = plan_fixes(list(xdc_paths), board=board)
     if not dry_run and plan.patches:
@@ -796,9 +913,9 @@ async def verilog_compile_check(
     tool: str = "auto",
     timeout: float = 30.0,
 ) -> str:
-    """用 iverilog / verilator 做 Verilog 语法 + 连接性检查(比 Vivado 综合快 50 倍)。
+    """用 iverilog / verilator 做 Verilog 语法 + 连接性检查(通常比综合快得多)。
 
-    典型用途:写完或改完 RTL 想在几秒内确认"能不能过综合",不用等 30-60s Vivado。
+    典型用途:写完或改完 RTL 先查语法和连接错误,不用等 Vivado 综合。
     需要机器上装 iverilog 或 verilator:
         Windows: scoop install iverilog / choco install verilator
         Linux:   apt install iverilog / apt install verilator

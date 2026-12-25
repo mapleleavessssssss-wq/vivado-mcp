@@ -10,6 +10,8 @@ import re
 import time
 from dataclasses import dataclass, field
 
+from vivado_mcp.analysis import run_status
+
 _META_RE = re.compile(r"VMCP_RUN:(\w+)=(.*)")
 _PHASE_RE = re.compile(r"VMCP_RUN_PHASE:(\d+)\|(.*)")
 _TAIL_RE = re.compile(r"VMCP_RUN_TAIL:(\d+)\|(.*)")
@@ -46,14 +48,13 @@ class RunProgress:
     tail: list[PhaseLine] = field(default_factory=list)
 
     def is_running(self) -> bool:
-        s = self.status.lower()
-        return "running" in s or "queued" in s
+        return run_status.is_running(self.status)
 
     def is_complete(self) -> bool:
-        return "Complete!" in self.status
+        return run_status.is_complete(self.status)
 
     def is_error(self) -> bool:
-        return "ERROR" in self.status.upper()
+        return run_status.is_error(self.status)
 
     def current_phase(self) -> str:
         """最后一条 Phase/Starting 行,表示'当前在哪一步'。"""
@@ -158,7 +159,9 @@ def format_run_progress(rp: RunProgress, phase_window: int = 5) -> str:
     if rp.is_error():
         label = "失败"
     elif rp.is_complete():
-        label = "已完成"
+        label = "、".join(["已完成", *run_status.failures(rp.status)])
+    elif run_status.is_canceled(rp.status):
+        label = "已取消"
     elif rp.is_running():
         label = "运行中"
     else:
@@ -206,6 +209,11 @@ def format_run_progress(rp: RunProgress, phase_window: int = 5) -> str:
                 f"[!] 注意: log 最近 {_fmt_age(age)}才更新,"
                 "若长时间无变化,可能 Vivado 卡住或进程已退。"
             )
+    elif run_status.failures(rp.status):
+        out.append(
+            "建议: 运行 get_timing_report 查看违例路径;"
+            "有网络没布通时用 run_tcl('report_route_status -return_string') 查看。"
+        )
     elif rp.is_complete():
         out.append(
             "建议: 运行 get_next_suggestion 看下一步,"

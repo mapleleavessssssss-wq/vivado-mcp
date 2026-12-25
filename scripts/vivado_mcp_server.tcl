@@ -17,12 +17,12 @@
 namespace eval ::vmcp {
     # 默认端口；可被注入前的 `set ::VMCP_PORT_PREF <port>` 覆盖为确切目标端口
     variable DEFAULT_PORT 9999
-    variable active_port 0
-    variable server_sock {}
-
-    # 每个客户端连接的状态
-    variable client_state
-    array set client_state {}
+    # 本脚本会被多次 source（init.tcl 一次、MCP 的 -source 一次，用户也可能手动再来一次），
+    # 状态变量只在不存在时初始化：清空 server_sock 就再也关不掉旧端口
+    variable active_port
+    if {![info exists active_port]} { set active_port 0 }
+    variable server_sock
+    if {![info exists server_sock]} { set server_sock {} }
 }
 
 ## JSON 字符串转义：只处理 {"rc", "output"} 两字段够用
@@ -69,36 +69,57 @@ proc ::vmcp::send_response {chan rc output} {
     flush $chan
 }
 
-## 读取 4 字节长度头 + payload，返回 payload 字符串（UTF-8 解码）
-## 返回空字符串表示连接关闭或出错
+## 读取 4 字节长度头 + payload。返回 [list 1 <命令>]（UTF-8 解码），
+## 连接关闭或出错时返回 [list 0 ""]。长度 0 是空命令，不是连接异常
 proc ::vmcp::read_request {chan} {
     # 阻塞读 4 字节长度
     set hdr [read $chan 4]
     if {[string length $hdr] != 4} {
-        return ""
+        return [list 0 ""]
     }
     binary scan $hdr I len
-    if {$len <= 0 || $len > 10485760} {
+    if {$len < 0 || $len > 10485760} {
         # 非法长度或超过 10MB，视为连接异常
-        return ""
+        return [list 0 ""]
     }
     # 按长度读 payload
     set payload_bytes [read $chan $len]
     if {[string length $payload_bytes] != $len} {
-        return ""
+        return [list 0 ""]
     }
-    return [encoding convertfrom utf-8 $payload_bytes]
+    return [list 1 [encoding convertfrom utf-8 $payload_bytes]]
 }
 
 ## 捕获 puts 到 stdout 的输出：和 subprocess 模式保持协议一致
 ## （否则 diagnostic / poll 等依赖 puts VMCP_XXX 的内部命令在 TCP 模式下拿不到输出）
 namespace eval ::vmcp {
-    variable captured_buf ""
+    # 通过 run_tcl 重新 source 本脚本时，正有一条命令在执行，下面三个都不能清掉
+    variable captured_buf
+    if {![info exists captured_buf]} { set captured_buf "" }
+    # 正在执行命令时为 1；这期间收到的其他请求先记在 waiting_chans，执行完再处理
+    variable executing
+    if {![info exists executing]} { set executing 0 }
+    variable waiting_chans
+    if {![info exists waiting_chans]} { set waiting_chans [list] }
+
+    # captured_puts 平时叫这个名字，执行命令期间被改名成 ::puts（见 exec_with_capture）。
+    # 命令执行期间 source 时要更新的是 ::puts；多建一个 captured_puts，命令结束时改不回名字，
+    # 之后每条命令都会失败
+    variable puts_proc ::vmcp::captured_puts
+    if {[llength [info commands ::__orig_puts]]} {
+        if {[llength [info commands ::vmcp::captured_puts]]} {
+            # 两个都在：旧版脚本已经出过上面的问题，把 puts 恢复原样
+            rename ::puts {}
+            rename ::__orig_puts ::puts
+        } else {
+            set puts_proc ::puts
+        }
+    }
 }
 
 ## puts 拦截 proc。rename 后会在 global namespace 被调用，
 ## 因此变量引用必须用绝对路径 ::vmcp::captured_buf（不用 variable 指令）
-proc ::vmcp::captured_puts {args} {
+proc $::vmcp::puts_proc {args} {
     # puts 签名：puts ?-nonewline? ?channelId? string
     set nonewline 0
     set idx 0
@@ -116,10 +137,15 @@ proc ::vmcp::captured_puts {args} {
         set text [lindex $remaining 0]
     }
 
-    # 非 stdout（stderr / 用户打开的 channel）透传原 puts
-    if {$chan ne "stdout"} {
+    # GUI 进程不一定有 stderr，写不进去不算命令失败
+    if {$chan eq "stderr"} {
         catch {eval ::__orig_puts $args}
-        return
+        return ""
+    }
+    # 用户打开的 channel 透传原 puts。写入失败（磁盘满、channel 只读或已关闭）必须报错，
+    # 否则写文件的命令没写进去也会返回成功
+    if {$chan ne "stdout"} {
+        return [eval ::__orig_puts $args]
     }
 
     # stdout → 捕获到全局 buffer（绝对路径引用）
@@ -142,6 +168,11 @@ proc ::vmcp::exec_with_capture {cmd} {
     rename ::vmcp::captured_puts ::puts
 
     set rc [catch {uplevel #0 $cmd} ret __opts]
+    # 顶层 return 的返回码是 2，但和 source 文件一样算正常结束；
+    # return -code error 的真实结果在 -code 里，仍是错误
+    if {$rc == 2} {
+        set rc [dict get $__opts -code]
+    }
 
     # 恢复原 puts
     rename ::puts ::vmcp::captured_puts
@@ -160,19 +191,46 @@ proc ::vmcp::exec_with_capture {cmd} {
 
 ## 客户端可读事件回调
 proc ::vmcp::on_readable {chan} {
+    variable executing
+    variable waiting_chans
+
+    # 命令里调用 update / vwait 时，事件循环会在它执行中途跑到这里。puts 已被替换，
+    # 不能嵌套执行：先不读这个连接，等当前命令结束再处理，请求留在 socket 缓冲区里
+    if {$executing} {
+        fileevent $chan readable {}
+        lappend waiting_chans $chan
+        return
+    }
+
     if {[eof $chan] || [catch {fblocked $chan} blocked]} {
         catch {close $chan}
         return
     }
 
-    set cmd [::vmcp::read_request $chan]
-    if {$cmd eq ""} {
+    foreach {ok cmd} [::vmcp::read_request $chan] break
+    if {!$ok} {
         catch {close $chan}
+        return
+    }
+    if {$cmd eq ""} {
+        if {[catch {::vmcp::send_response $chan 1 "vivado-mcp: empty command"}]} {
+            catch {close $chan}
+        }
         return
     }
 
     # 带 puts 捕获的 eval
-    set result [::vmcp::exec_with_capture $cmd]
+    set executing 1
+    set failed [catch {::vmcp::exec_with_capture $cmd} result]
+    set executing 0
+    set waiting $waiting_chans
+    set waiting_chans [list]
+    foreach other $waiting {
+        catch {fileevent $other readable [list ::vmcp::on_readable $other]}
+    }
+    if {$failed} {
+        set result [list 1 "vivado-mcp: $result"]
+    }
     set rc [lindex $result 0]
     set output [lindex $result 1]
 
@@ -212,6 +270,11 @@ proc ::vmcp::start {} {
     ## 运行期 puts 保持纯 ASCII:Vivado 2019.1 按系统编码 source 本脚本,
     ## 中文输出在 cp936/cp1252 控制台会乱码(本文件注释不输出,不受影响)
     if {$server_sock ne ""} {
+        # 端口没变且还在监听：回调按名字查找，已经是新定义，不用重新绑定
+        if {$active_port == $port && ![catch {fconfigure $server_sock -sockname}]} {
+            puts "vivado-mcp server already listening on port $port"
+            return $port
+        }
         puts "vivado-mcp: rebind: closing old port $active_port, rebinding to $port"
         catch {close $server_sock}
         set server_sock {}

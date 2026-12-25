@@ -8,6 +8,9 @@
    - 传统：``set_property PACKAGE_PIN W5 [get_ports clk]``
    - -dict：``set_property -dict { PACKAGE_PIN W5 IOSTANDARD LVCMOS33 } [get_ports clk]``
 
+   - 跨行花括号、``-dict [list ...]``、``get_ports -quiet``、带引号的引脚、
+     端口的 ``LOC``。看不懂的行由 ``scan_xdc_file`` 报告行号，不会悄悄略过。
+
    **B3 修复**：原 Tcl 正则只支持传统语法，导致 90% 的现代项目（用 -dict 语法）
    `verify_io_placement` 返回"未找到 PACKAGE_PIN 约束"。改走纯 Python 后两种都支持。
 """
@@ -125,26 +128,122 @@ def _ends_with_continuation(line: str) -> bool:
     return (len(line) - len(line.rstrip("\\"))) % 2 == 1
 
 
-def _fold_continuations(text: str) -> list[tuple[int, str]]:
-    """把反斜杠续行折叠成逻辑行,返回 [(首个物理行号, 逻辑行)] 列表。
+# 只有这两条命令的花括号会跨行折叠。if / foreach 的花括号里是别的命令,仍然逐行看
+_FOLDED_COMMAND_RE = re.compile(r"\ufeff?\s*(?:set_property|create_clock)\b")
 
-    Tcl 中 backslash-newline 等价于一个空格,XDC 里
-    ``create_clock -name sys_clk \\`` + 续行 ``-period 10 [get_ports clk]``
-    是合法写法。逐物理行的正则扫描会看不见续行内容,这里先折叠。
-    行号取续行链的首个物理行,供 lint 报告与 fixer 定位。
+
+def _has_open_brace(line: str) -> bool:
+    """命令在这里还没有结束:花括号还没有配对。"""
+    depth = 0
+    escaped = False
+    for ch in _strip_comment(line):
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+    return depth > 0
+
+
+def _logical_lines(text: str) -> list[tuple[int, int, str]]:
+    """把跨行的命令折叠成一行,返回 [(首行号, 末行号, 逻辑行)] 列表。
+
+    两种跨行写法都合法:行尾反斜杠(等价于一个空格),以及花括号没有配对时直接换行:
+
+        set_property -dict {
+            PACKAGE_PIN W5
+        } [get_ports clk]
+
+    逐物理行的正则扫描看不见后面的内容,这里先折叠。行号供 lint 报告与 fixer 定位。
     """
     physical = [body for body, _ in _split_physical_lines(text)]
-    logical: list[tuple[int, str]] = []
+    logical: list[tuple[int, int, str]] = []
+
+    def _join_continuations(index: int) -> tuple[int, str]:
+        line = physical[index]
+        while _ends_with_continuation(line) and index + 1 < len(physical):
+            index += 1
+            line = line[:-1].rstrip() + " " + physical[index].lstrip()
+        return index, line
+
     i = 0
     while i < len(physical):
-        start_lineno = i + 1
-        line = physical[i]
-        while _ends_with_continuation(line) and i + 1 < len(physical):
-            i += 1
-            line = line[:-1].rstrip() + " " + physical[i].lstrip()
-        logical.append((start_lineno, line))
+        start = i
+        i, line = _join_continuations(i)
+        if _FOLDED_COMMAND_RE.match(line) and _has_open_brace(line):
+            end, joined = i, line
+            while _has_open_brace(joined) and end + 1 < len(physical):
+                # 又遇到一条命令,说明是漏写了右括号,不能把后面的约束都吞进来
+                if _FOLDED_COMMAND_RE.match(physical[end + 1]):
+                    break
+                end, more = _join_continuations(end + 1)
+                joined = joined.rstrip() + " " + more.lstrip()
+            if not _has_open_brace(joined):
+                i, line = end, joined
+        logical.append((start + 1, i + 1, line))
         i += 1
     return logical
+
+
+# -- 把等价写法统一成上面两条正则认识的样子 ------------------------------------ #
+
+_SWITCHES_RE = re.compile(r"\b(set_property|get_ports)((?:\s+-(?:quiet|verbose))+)(?=\s)", re.I)
+_DICT_LIST_RE = re.compile(r"-dict\s+\[\s*list\s+([^\[\]{}]*)\]", re.IGNORECASE)
+_DICT_QUOTED_RE = re.compile(r'-dict\s+"([^"{}]*)"', re.IGNORECASE)
+_WRAPPED_VALUE_RE = re.compile(
+    r"\b(PACKAGE_PIN|LOC|IOSTANDARD)\s+"
+    r"(?:\"\s*([^\"\s{}]+)\s*\"|\{\s*([^\"\s{}]+)\s*\})",
+    re.IGNORECASE,
+)
+# 端口的 LOC 写成封装引脚(W5、AA12)时和 PACKAGE_PIN 是一回事
+_PORT_LOC_RE = re.compile(
+    r"(set_property\s+(?:-dict\s+\{[^{}]*?)?)\bLOC"
+    r"(\s+[A-Z]{1,2}\d{1,2}\b[^{}\[\]]*\}?\s*\[\s*get_ports\b)",
+    re.IGNORECASE,
+)
+
+
+def _normalize_command(line: str) -> str:
+    line = _SWITCHES_RE.sub(r"\1", line)
+    line = _DICT_LIST_RE.sub(r"-dict {\1}", line)
+    line = _DICT_QUOTED_RE.sub(r"-dict {\1}", line)
+    line = _WRAPPED_VALUE_RE.sub(lambda m: f"{m[1]} {m[2] or m[3]}", line)
+    return _PORT_LOC_RE.sub(r"\1PACKAGE_PIN\2", line)
+
+
+# 会改动端口引脚的命令。属性名本身来自变量或命令时,也可能是在设置引脚
+_PIN_ASSIGN_RE = re.compile(
+    r"\b(?:re)?set_property\b[^;]*?\bPACKAGE_PIN\b"
+    r"|\bset_property\s+(?:-dict\s+)?[$\[][^;]*\bget_ports\b"
+    r"|\bset_property\s+(?:-dict\s+\{[^{}]*?)?\bLOC\s[^;]*\bget_ports\b"
+    r"|\bplace_ports\b",
+    re.IGNORECASE,
+)
+
+
+def _pins_in_command(line: str) -> tuple[list[tuple[str, str, str]], bool]:
+    """从一行(已去注释、已统一写法)取出 [(端口, 引脚, -dict 内容)]。
+
+    第二个返回值为 True 时,这一行还有设置引脚的语句没看懂(变量、-filter 等)。
+    """
+    pins: list[tuple[str, str, str]] = []
+    for m in _DICT_RE.finditer(line):
+        pin = _DICT_PIN_KEY_RE.search(m.group(1))
+        if pin:
+            pins.append((_clean_port(m.group(2)), pin.group(1), m.group(1)))
+    for m in _TRADITIONAL_RE.finditer(line):
+        pins.append((_clean_port(m.group(2)), m.group(1), ""))
+    known = [item for item in pins if "$" not in item[0] and "$" not in item[1]]
+    unclear = (
+        len(known) < len(pins)
+        or len(_PIN_ASSIGN_RE.findall(line)) > len(pins)
+        # 折叠之后花括号仍没有配对:漏写了右括号,不知道里面写了什么
+        or bool(_FOLDED_COMMAND_RE.match(line) and _has_open_brace(line))
+    )
+    return known, unclear
 
 
 def _clean_port(port_raw: str) -> str:
@@ -163,16 +262,10 @@ def _clean_port(port_raw: str) -> str:
     return re.sub(r"\\([\[\]])", r"\1", port)
 
 
-def parse_xdc_file(path: str | Path) -> list[XdcConstraint]:
-    """直接读取 XDC 文件，解析所有 PACKAGE_PIN 约束。
+def scan_xdc_file(path: str | Path) -> tuple[list[XdcConstraint], list[int]]:
+    """读取 XDC 文件,返回 (PACKAGE_PIN 约束, 没看懂的引脚语句所在行号)。
 
-    支持传统语法 和 ``-dict`` 语法两种写法。忽略 ``#`` 行注释。
-
-    Args:
-        path: XDC 文件路径。
-
-    Returns:
-        XdcConstraint 列表（可能为空）。
+    第二项不为空时,这些行里的引脚没有参与检查,调用方必须告诉用户。
 
     Raises:
         FileNotFoundError: 文件不存在。
@@ -180,52 +273,28 @@ def parse_xdc_file(path: str | Path) -> list[XdcConstraint]:
     """
     path_obj = Path(path)
     text = _read_xdc_text(path_obj)[0]
-    source_file = str(path_obj)
-
     constraints: list[XdcConstraint] = []
+    unchecked: list[int] = []
+    for lineno, _, raw_line in _logical_lines(text):
+        pins, unclear = _pins_in_command(_normalize_command(_strip_comment(raw_line)))
+        constraints.extend(
+            XdcConstraint(source_file=str(path_obj), line_number=lineno, pin=pin, port=port)
+            for port, pin, _ in pins
+        )
+        if unclear:
+            unchecked.append(lineno)
+    return constraints, unchecked
 
-    # 先折叠反斜杠续行:跨行 -dict 约束逐物理行扫描会静默解析为 0 条
-    for lineno, raw_line in _fold_continuations(text):
-        # 去除行尾注释（# 后面的内容），但保留引号内的 #
-        line = _strip_comment(raw_line)
-        if not line.strip():
-            continue
 
-        # 先尝试 -dict 语法
-        for m in _DICT_RE.finditer(line):
-            inner = m.group(1)
-            port = _clean_port(m.group(2))
-            pin_match = _DICT_PIN_KEY_RE.search(inner)
-            if pin_match:
-                constraints.append(
-                    XdcConstraint(
-                        source_file=source_file,
-                        line_number=lineno,
-                        pin=pin_match.group(1),
-                        port=port,
-                    )
-                )
+def parse_xdc_file(path: str | Path) -> list[XdcConstraint]:
+    """只取 PACKAGE_PIN 约束,忽略 ``#`` 注释。异常同 ``scan_xdc_file``。"""
+    return scan_xdc_file(path)[0]
 
-        # 再尝试传统语法（与 -dict 互斥，因为 -dict 行含 "-dict" 关键字，不会误匹配）
-        # 但为保险起见用 if 而非 elif，允许两种语法混在同一行（罕见但合法）
-        # -dict 行不会匹配传统正则因为 "PACKAGE_PIN" 前没有独立的 set_property 后直接接
-        for m in _TRADITIONAL_RE.finditer(line):
-            # 排除 -dict 的误匹配：如果同一段已被 _DICT_RE 覆盖，跳过
-            # 简单办法：看前面是不是 "-dict {" 开头
-            before = line[:m.start()]
-            if "-dict" in before and "{" in before and "}" not in before:
-                continue
-            port = _clean_port(m.group(2))
-            constraints.append(
-                XdcConstraint(
-                    source_file=source_file,
-                    line_number=lineno,
-                    pin=m.group(1),
-                    port=port,
-                )
-            )
 
-    return constraints
+def format_line_numbers(lines: list[int], limit: int = 20) -> str:
+    """行号列表转成 ``3、5、7`` 这样的文字,太多时只列前面的。"""
+    shown = "、".join(str(n) for n in lines[:limit])
+    return shown + (f" 等 {len(lines)} 行" if len(lines) > limit else "")
 
 
 def _strip_comment(line: str) -> str:

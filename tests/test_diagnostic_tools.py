@@ -103,7 +103,7 @@ class TestGetCriticalWarnings:
         # 验证包含分类标签
         assert "GT_PIN_CONFLICT" in result
         # 验证包含建议
-        assert "GT Location" in result or "GT LOC" in result or "GT端口" in result
+        assert "GT Location" in result or "GT LOC" in result or "GT 端口" in result
         # 验证提到了受影响端口
         assert "pcie_7x_mgt_rtl_0_rxp[0]" in result
 
@@ -381,7 +381,7 @@ class TestCompareWithLast:
                 run_name="impl_1", session_id="default", ctx=ctx
             )
 
-        assert "差分报告" not in result
+        assert "与上一次运行的对比" not in result
         # 但快照必须已经落盘到 proj/.vmcp/
         snapshot_path = proj / ".vmcp" / "last_cw_impl_1.json"
         assert snapshot_path.exists()
@@ -390,7 +390,7 @@ class TestCompareWithLast:
     async def test_compare_without_prior_snapshot_shows_baseline_hint(
         self, tmp_path, monkeypatch
     ):
-        """compare_with_last=True 但无上次快照:提示"基线已保存"。"""
+        """compare_with_last=True 但无上次快照:提示没有上一次的结果。"""
         from vivado_mcp.tools.diagnostic_tools import get_critical_warnings
 
         monkeypatch.setattr(Path, "home", lambda: tmp_path)
@@ -415,8 +415,31 @@ class TestCompareWithLast:
                 ctx=ctx,
             )
 
-        assert "差分报告" in result
-        assert "基线" in result or "无上次快照" in result
+        assert "没有上一次的结果，本次已保存" in result
+
+    async def test_compare_says_when_run_was_not_repeated(self, tmp_path):
+        """改了代码但没有重跑:日志还是同一份,不能说修改有没有效果。"""
+        from vivado_mcp.tools.diagnostic_tools import get_critical_warnings
+
+        results = []
+        for log in ("100-5", "100-5", "200-7"):
+            session = self._make_session_with_cws(
+                ["CRITICAL WARNING: [DRC BIVC-1] bank 14."], proj_dir=str(tmp_path)
+            )
+            counts, *rest = session.execute.side_effect
+            session.execute.side_effect = [
+                _make_tcl_result(f"{counts.output}\nVMCP_DIAG_LOG:{log}"), *rest
+            ]
+            with patch(
+                "vivado_mcp.tools.diagnostic_tools._require_session", return_value=session
+            ):
+                results.append(await get_critical_warnings(
+                    compare_with_last=True, ctx=_mock_context(session)
+                ))
+        assert "没有上一次的结果，本次已保存" in results[0]
+        assert "没有重新运行" in results[1]
+        assert "和上次相同" not in results[1]
+        assert "仍存在 1 条" in results[2]
 
     @pytest.mark.asyncio
     async def test_second_call_compare_shows_resolved_and_persistent(
@@ -466,7 +489,7 @@ class TestCompareWithLast:
                 ctx=ctx2,
             )
 
-        assert "差分报告" in result
+        assert "与上一次运行的对比" in result
         assert "已消除 1 条" in result
         assert "仍存在 1 条" in result
         # 已消除里应提到 Vivado 12-1411
@@ -521,7 +544,7 @@ class TestCompareWithLast:
         assert "已消除 1 条" in result
         assert "新出现 1 条" in result
         assert "DRC NSTD-1" in result
-        assert "新问题" in result or "检查" in result
+        assert "逐条核对" in result
 
     @pytest.mark.asyncio
     async def test_project_dir_none_still_snapshots_to_fallback(
@@ -655,7 +678,105 @@ class TestCompareWithLast:
             "VMCP_RUNLOG_ERR:5|ERROR: [Common 17-39] failed\nVMCP_RUNLOG_ERR_DONE",
             f"VMCP_PROJDIR:{proj}",
         ], compare_with_last=True)
-        assert "可能提前中止" in result
+        assert "2 条严重警告没有再出现，但这次运行没有完成" in result
+        assert "新出现 1 条错误" in result
+
+    @staticmethod
+    def _run(errors=(), cws=(), status="route_design Complete!", proj=""):
+        """一次运行的日志对应的命令输出。"""
+        outputs = [
+            f"VMCP_DIAG:errors={len(errors)},critical_warnings={len(cws)},warnings=0\n"
+            f"VMCP_DIAG_STATUS:{status}"
+        ]
+        if errors:
+            outputs.append("\n".join(
+                f"VMCP_RUNLOG_ERR:{n}|ERROR: {e}" for n, e in enumerate(errors, 1)))
+        if cws:
+            outputs.append("\n".join(
+                f"VMCP_CW:{n}|CRITICAL WARNING: {c}" for n, c in enumerate(cws, 1)))
+        outputs.append(f"VMCP_PROJDIR:{proj}")
+        if not errors and not cws:
+            outputs.append(f"VMCP_TAIL:status={status}\nVMCP_TAIL_LINE:9|x\nVMCP_TAIL_DONE")
+        return outputs
+
+    _THREE = ("[Synth 8-439] module 'a'", "[Synth 8-439] module 'b'", "[Synth 8-27] c")
+
+    @pytest.mark.asyncio
+    async def test_fixed_errors_are_reported(self, tmp_path):
+        """上次 3 条错误,这次修好了。以前说"已消除 0 条……本次修改未造成影响"。"""
+        await self._call(self._run(self._THREE, status="synth_design ERROR", proj=tmp_path))
+        result = await self._call(self._run(proj=tmp_path), compare_with_last=True)
+        assert "错误: 已消除 3 条" in result
+        assert "上次的 3 条错误都已消除。" in result
+        assert "两次都没有严重警告。" in result
+        assert "相同" not in result
+
+    @pytest.mark.asyncio
+    async def test_errors_and_warnings_get_separate_conclusions(self, tmp_path):
+        cw = ("[DRC BIVC-1] bank 14",)
+        await self._call(self._run(cws=cw, proj=tmp_path))
+        result = await self._call(self._run(
+            self._THREE[:1], cw, "place_design ERROR", tmp_path), compare_with_last=True)
+        assert "新出现 1 条错误" in result
+        assert "严重警告和上次相同，这次修改没有解决它们。" in result
+
+    @pytest.mark.asyncio
+    async def test_warnings_after_a_failed_run_are_not_blamed_on_the_change(self, tmp_path):
+        """上次综合就失败了,走不到布线;这次的严重警告不一定是改出来的。"""
+        await self._call(self._run(self._THREE, status="synth_design ERROR", proj=tmp_path))
+        result = await self._call(
+            self._run(cws=("[Timing 38-282] x",), proj=tmp_path), compare_with_last=True)
+        assert "新出现 1 条严重警告。上次运行没有完成" in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", ["Running route_design...", "place_design ERROR"])
+    async def test_fewer_warnings_in_an_unfinished_run_is_not_a_fix(self, tmp_path, status):
+        """剩 1 条严重警告、日志里没有 ERROR,但 run 没跑完:以前会说"修复方向正确"。"""
+        snapshot = await self._save_two_cws(tmp_path)
+        before = snapshot.read_text(encoding="utf-8")
+        result = await self._call(self._run(
+            cws=("[DRC BIVC-1] bank 14.",), status=status, proj=tmp_path), compare_with_last=True)
+        assert "本次不对比" in result and status in result
+        assert "已消除" not in result
+        assert snapshot.read_text(encoding="utf-8") == before
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("report,expected", [
+        ({"errors": 3}, "上次的记录里没有保存错误内容,不能逐条对比。上次 3 条,这次 0 条。"),
+        ({}, "上次没有记录错误"),
+        ({"errors": 0}, "两次都没有错误。"),
+    ])
+    async def test_reads_snapshot_without_errors_field(self, tmp_path, report, expected):
+        (tmp_path / ".vmcp").mkdir()
+        (tmp_path / ".vmcp" / "last_cw_impl_1.json").write_text(json.dumps({
+            "version": 1, "run_name": "impl_1", "log_id": "", "previous": None,
+            "report": report, "raw_cws": [],
+        }), encoding="utf-8")
+        result = await self._call(self._run(proj=tmp_path), compare_with_last=True)
+        assert expected in result
+
+    @pytest.mark.asyncio
+    async def test_incomplete_error_details_are_not_compared(self, tmp_path):
+        await self._call(self._run(self._THREE, status="synth_design ERROR", proj=tmp_path))
+        outputs = self._run(self._THREE, status="synth_design ERROR", proj=tmp_path)
+        outputs[1] = outputs[1].splitlines()[0]
+        result = await self._call(outputs, compare_with_last=True)
+        assert "错误详情未读全" in result and "已消除" not in result
+
+    def test_count_script_reports_the_run_status(self, tmp_path):
+        """状态由计数脚本一起给出,用真实的 Tcl 执行。"""
+        tkinter = pytest.importorskip("tkinter")
+        from vivado_mcp.tcl_scripts import COUNT_WARNINGS
+
+        (tmp_path / "runme.log").write_text("ERROR: [A 1-1] x\n", encoding="utf-8")
+        tcl = tkinter.Tcl()
+        tcl.setvar("dir", tmp_path.as_posix())
+        tcl.eval('set out ""; proc puts {l} { append ::out "$l\\n" }; '
+                 "proc get_runs {n} { return $n }; proc get_property {p o} "
+                 "{ if {$p eq {DIRECTORY}} { return $::dir }; return {place_design ERROR} }")
+        tcl.eval(COUNT_WARNINGS.format(run_name="impl_1"))
+        assert "VMCP_DIAG:errors=1," in tcl.getvar("out")
+        assert "VMCP_DIAG_STATUS:place_design ERROR" in tcl.getvar("out")
 
     @pytest.mark.asyncio
     async def test_unknown_project_is_not_compared(self, tmp_path, monkeypatch):
@@ -753,6 +874,30 @@ class TestVerifyIoPlacement:
         assert "匹配正确:      1" in result
         assert "均正确" not in result
         assert "missing.xdc" in result
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("known,mark", [
+        ("", "没有能核对的"),
+        ("set_property PACKAGE_PIN U16 [get_ports {led[0]}]\n", "核对不完整"),
+    ])
+    async def test_unreadable_lines_are_listed(self, tmp_path, known, mark):
+        """引脚来自变量时没有核对,不能报告全部正确,也不能说没有约束。"""
+        from vivado_mcp.tools.diagnostic_tools import verify_io_placement_tool
+
+        xdc = tmp_path / "v.xdc"
+        xdc.write_text(
+            known + "foreach {p n} $map {\n  set_property PACKAGE_PIN $p [get_ports $n]\n}\n",
+            encoding="utf-8")
+        session = AsyncMock()
+        session.execute.side_effect = [
+            _make_tcl_result(f"VMCP_XDC_FILE:{xdc}"),
+            _make_tcl_result(_load_fixture("sample_report_io_2019_1.txt")),
+        ]
+        with patch("vivado_mcp.tools.diagnostic_tools._require_session", return_value=session):
+            result = await verify_io_placement_tool(ctx=_mock_context(session))
+        assert mark in result
+        assert f"v.xdc: 第 {3 if known else 2} 行" in result
+        assert "均正确" not in result
 
 
 # ====================================================================== #
@@ -1171,9 +1316,9 @@ class TestGenerateBitstreamSafety:
             )
 
         assert "比特流生成结果" in result
-        assert "[DEGRADED] 前置 CW 安全检查未能执行" in result
+        assert "[DEGRADED] 严重警告检查未能执行" in result
         assert "Common 17-53" in result
-        assert "未经 CRITICAL WARNING 门禁" in result
+        assert "这次没有检查严重警告，烧板前请运行 check_bitstream_readiness" in result
 
     @pytest.mark.asyncio
     async def test_precheck_sentinel_missing_appends_degraded(self):
@@ -1197,7 +1342,7 @@ class TestGenerateBitstreamSafety:
                 impl_run="impl_1", force=False, session_id="default", ctx=ctx
             )
 
-        assert "[DEGRADED] 前置 CW 安全检查未能执行" in result
+        assert "[DEGRADED] 严重警告检查未能执行" in result
         assert "VMCP_PRE_BIT" in result
 
     @pytest.mark.asyncio
@@ -1221,7 +1366,7 @@ class TestGenerateBitstreamSafety:
                 impl_run="impl_1", force=False, session_id="default", ctx=ctx
             )
 
-        assert "[DEGRADED] 前置 CW 安全检查失败" in result
+        assert "[DEGRADED] 严重警告检查失败" in result
         assert "超时" in result
 
     @pytest.mark.asyncio
@@ -1572,7 +1717,7 @@ class TestNonStandardFallback:
 
         assert "非标错误" in result
         assert "TclStackFree" in result
-        assert "messageDb 显示无" in result
+        assert "没有标准格式的错误，但日志末尾有异常信息" in result
         assert "1500" in result
         assert "ASCII" in result
 

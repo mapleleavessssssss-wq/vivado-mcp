@@ -83,6 +83,12 @@ _CORE_RESOURCES = (
     "BUFGCTRL",
     "MMCME2_ADV",
     "PLLE2_ADV",
+    # UltraScale(+) 的时钟资源
+    "GLOBAL CLOCK BUFFERs",
+    "BUFGCE",
+    "BUFG_GT",
+    "MMCM",
+    "PLL",
 )
 
 # Memory 表的 Block RAM 子行(detail=True 时输出,不进 resources)

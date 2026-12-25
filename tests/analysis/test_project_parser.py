@@ -87,3 +87,10 @@ def test_empty_report_no_exception():
     assert isinstance(info, ProjectInfo)
     assert info.project_name == ""
     assert info.files == []
+
+
+def test_file_without_type_is_kept():
+    """FILE_TYPE 为空的源文件以前整行丢掉,会被当成"工程里没有源文件"。"""
+    info = parse_project_info("VMCP_PROJ_FILE:source||C:/p/top.v")
+    assert [f.path for f in info.files] == ["C:/p/top.v"]
+    assert "[类型未知] C:/p/top.v" in format_project_info(info)

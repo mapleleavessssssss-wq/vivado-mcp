@@ -28,7 +28,7 @@ async def run_tcl(
 
     这是最通用的工具，可以执行任何 Vivado Tcl 命令，包括：
 
-    - 项目: ``create_project``, ``open_project``, ``add_files``, ``set_property top``
+    - 工程: ``create_project``, ``open_project``, ``add_files``, ``set_property top``
     - 约束: ``create_clock``, ``set_property PACKAGE_PIN``
     - IP: ``create_ip``, ``generate_target``, ``set_property CONFIG.*``
     - Block Design: ``create_bd_design``, ``create_bd_cell``, ``connect_bd_intf_net``
@@ -41,128 +41,19 @@ async def run_tcl(
 
     **路径含特殊字符时请用 safe_tcl 而非 run_tcl**，避免 Tcl 解析错误。
 
-    **XSim 仿真常见坑摘要**（0.3.17 实战沉淀,下面即完整清单）:
+    **仿真前请先看 Prompt ``simulation_bringup``**，里面有 XSim 命令的注意事项。最常遇到的两条：
 
-    - **`add_wave_group` 必须配 `-into $g`**,否则信号全跑到顶层,group 是空的:
-
-      ```tcl
-      set g [add_wave_group sig_grp]
-      add_wave -into $g /tb/clk     ;# ✓ 进 group
-      add_wave /tb/rst              ;# ✗ 跑到顶层
-      ```
-
-    - **`add_wave` / `get_objects` 拒 escaped id**,必须先 `current_scope` 切到目标
-      scope 再用 short name:
-
-      ```tcl
-      # ✗ add_wave {\u_dut/sig}
-      current_scope /tb/u_dut       ;# ✓ 切上下文
-      add_wave sig
-      ```
-
-    - **`get_scopes` 不支持多 path 参数**,一次只能查一个 scope,多个要 foreach 逐个:
-
-      ```tcl
-      # ✗ get_scopes /tb/u_dut /tb/u_ctrl
-      foreach __p {/tb/u_dut /tb/u_ctrl} { puts "$__p: [get_scopes $__p]" }
-      ```
-
-    - **`size > 1` filter 对 escaped id 总线对象无效且不报错**(其 size 属性可能
-      =1,静默漏数据)。筛总线别依赖 size,改用 `regexp NAME` 匹配 `\[.*:.*\]`
-      总线命名约定。
-
-    - **清空波形只认 `remove_wave [get_waves *]`**,`-all` / `*` / `-of_objects` 都
-      不工作(XSim 2019.1 bug)
-
-    - **`xsim -tclbatch` 文件必须显式 `quit`**,EOF 不自动退出,会卡死 CI
-
-    - **`if-generate` 命名块不是 scope** —— 内部 reg 无 add_wave 寻址路径
-
-    - **`[N]` / `[X]` 在 Tcl 字符串里会触发命令替换**,用 `{}` 包字面路径:
-
-      ```tcl
-      # ✗ add_wave /tb/gen_ch[0].u/sig    invalid command "0"
-      add_wave {/tb/gen_ch[0].u/sig}
-      ```
-
-    - **marker 复位 = 磁盘 wcfg 干净时重载**。marker 存在 .wcfg 的
-      `<wave_markers><marker time="..fs"/></wave_markers>`,清掉/复位用一行:
-
-      ```tcl
-      close_wave_config -force          ;# 丢内存里的脏 marker
-      open_wave_config C:/path/wave.wcfg ;# 从干净磁盘文件重载
-      ```
-
-    **Vivado 2019.1 实测坑**:
-
-    - **task 里的 `$finish` 会弹 2 个 `Unable to Open File` 窗口**,`run` 卡到窗口关闭
-      才返回。把 `$finish` 放到 initial / always 里。MCP 启动的 GUI 会自动关闭它们并在
-      结果里说明;attach 会话只报告,要到 Vivado 窗口里手动关闭。
-    - **Tcl 版本是 8.5,没有 `lmap`**,用 `foreach` + `lappend`。
-    - **`create_bd_port` 没有 `-freq_hz`**,用 `set_property`:
-
-      ```tcl
-      set p [create_bd_port -dir I -type clk clk]
-      set_property CONFIG.FREQ_HZ 100000000 $p
-      ```
-
-    **仿真打印**:`$display` 不进 Tcl 返回值。MCP 启动的 GUI 里,命令含 `run` /
-    `launch_simulation` / `relaunch_sim` 时结果末尾会附日志新增内容;`source` 脚本里的
-    `run` 不附,到 `list_sessions` 的 `startup_log` 路径查看。
-
-    **set_property / radix 写脚本陷阱**(0.3.20 实战沉淀,无 err 静默踩):
-
-    - **`-filter "name =~ {...[$var]...}"` 会污染后续 `set_property` 静默失败**。
-      `[$var]` 触发 Tcl 命令替换,虽然 get_scopes 内部 fallback 仍返回正确对象,
-      但污染后续 wave property 路径,`set_property RADIX dec $w` 静默不生效。
-      改用 `foreach + regexp` 自己过滤,绕开 filter 字符串里的 `[$var]`。
-
-    - **`set_property RADIX` value 大小写敏感**(大多数 Vivado property 是大小写
-      不敏感的,这条是反直觉的例外):
-      ```tcl
-      set_property RADIX dec $w   ;# ✓ RADIX=dec
-      set_property RADIX DEC $w   ;# ✗ 静默退回 RADIX=default,不报错
-      ```
-
-    - **`add_wave -radix` 和 `set_property RADIX` 接受的 value 集合不一致**:
-      ```
-      add_wave -radix : default | dec | bin | oct | hex | unsigned | ascii | smag
-      set_property RADIX: dec | hex(其他实测未通过;大写一律不接受)
-      ```
-      signed decimal 在 XSim 叫 `dec`,**不是** `signed`(从 ModelSim/QuestaSim
-      带过来的命名习惯会踩)。
-
-    - **Analog 波形可纯 Tcl 渲染(早期文档误判"无 Tcl 接口"的真根因)**。
-      WaveformStyle 不在 `list_property $w` / `set_property` 全集里,要用专用命令
-      `set_wave_prop`。当年踩坑是因为值写成了裸 `ANALOG`——Vivado 收下不报错但
-      渲染器不认,只改属性值不渲染(静默接受陷阱)。**正确值必须带 `STYLE_` 前缀**,
-      且信号寻址有两个静默坑(实测 2019.1):
-
-      ```tcl
-      # ★ get_waves 按"显示名"(如 y0[15:0])/glob 匹配,传全路径 /tb/y0 返回空!
-      #   且 set_wave_prop 对空对象 rc=0 静默接受 → 信号没 add 会伪装成功,务必先判空。
-      set w [get_waves -quiet y0*]   ;# 用显示名/glob;或遍历 get_waves * 按 DESIGN_OBJECT 全路径过滤
-      if {[llength $w]} {
-        set_wave_prop WaveformStyle STYLE_ANALOG $w  ;# ★ 裸 ANALOG 静默吞值不渲染
-        set_wave_prop AnalogMin -2048 $w             ;# 贴数据范围:太宽压平,太窄削顶
-        set_wave_prop AnalogMax  2047 $w
-        set_wave_prop AnalogInterpolation LINEAR $w
-        set_property HEIGHT 80 $w                     ;# 存为 CellHeight
-      }
-      ```
-
-      - **无法 Tcl 读回**:`get_wave_prop` 不存在、`report_wave_props` 输出不可捕获,
-        设完只能人眼确认渲染(MCP `set_wave_analog` 工具已封装寻址 + STYLE_ 前缀)。
-      - **重载冲掉 analog**:先定好 zoom 再实时上 analog,别先改 analog 再 open_wave_config。
-      - **wcfg 磁盘路径属性是 `FILE_PATH`**(不是 FILE_NAME,后者报 [Common 17-54]):
-        `get_property FILE_PATH [current_wave_config]`(MCP `set_wave_zoom` 改 zoom_setting 用此)。
+    - 路径里有 ``[0]`` 时用花括号包住，例如 ``add_wave {/tb/gen_ch[0].u/sig}``，
+      否则 Tcl 会把 ``[0]`` 当成命令执行。
+    - testbench 的 task 里不要写 ``$finish``，要放到 initial 或 always 里。Vivado 2019.1
+      会因此弹出 ``Unable to Open File`` 窗口，``run`` 要等窗口关闭才返回。
 
     Args:
         command: Tcl 命令文本（支持多行）。
         session_id: 目标会话 ID，默认 "default"。
         timeout: 命令执行超时秒数，默认 120。注意超时语义:超时只是 MCP 停止
-            等待并返回错误,**命令在 Vivado 里仍在继续跑**(不会被取消),后续
-            命令会排队等它跑完。长任务(综合/实现/比特流)请改用
+            等待并返回错误,**命令在 Vivado 里仍在继续跑**(不会被取消),它跑完
+            之前,后续命令会被拒绝并提示稍后重试。长任务(综合/实现/比特流)请改用
             run_synthesis / run_implementation / generate_bitstream
             (Python 轮询不阻塞),或按预期耗时调大本值。
     """

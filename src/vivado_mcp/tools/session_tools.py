@@ -66,7 +66,7 @@ def _check_win_curdir_policy() -> str:
         "\n⚠  警告:注册表中存在 NoDefaultCurrentDirectoryInExePath "
         f"({', '.join(found_at)})。"
         "\n   该变量存在即生效,设成 0 无效。Vivado 2019.1 spawn compile.bat 时不带路径,"
-        "继承了它的 Vivado 跑 launch_simulation 会挂。"
+        "受影响的 Vivado 运行 launch_simulation 会失败。"
         "\n   即时绕过:在该 Vivado 的 Tcl Console 执行"
         "\n   unset ::env(NoDefaultCurrentDirectoryInExePath)"
         "\n   根治:删除该值(HKLM 需管理员),改完重开 Vivado:"
@@ -109,19 +109,12 @@ def _check_ascii_paths(vivado_path: str | None, cwd: str | None = None) -> str:
         return ""
 
     return (
-        "\n⚠  警告:检测到路径含非 ASCII 字符:\n"
+        "\n⚠  警告:路径里有中文或其他非英文字符:\n"
         + "\n".join(f"   {p}" for p in non_ascii_paths)
-        + "\n   Vivado 2019.x 在中文路径下可能触发 TclStackFree 崩溃(0.3.13 实战见过)。"
-        "\n   范围:综合 .runs/ .sim/ 输出目录 + GUI session 内 cd/open_project"
-        " 同样会触发(0.3.17 实战补充)。"
-        "\n   建议工程目录搬到纯 ASCII(如 C:/vivado_work/)。"
-        "\n   源文件中文 OK,但工程根目录 / 输出目录必须 ASCII。"
-        "\n   ─── 受影响命令(0.3.20 实战澄清)───"
-        "\n   ✗ 会踩:create_project / synth_design / launch_runs / "
-        "launch_simulation / open_project / cd 到中文目录"
-        "\n   ✓ 不踩(可忽略此警告):open_wave_database / get_* / report_* / "
-        "list_* / current_* 等纯读取/查询命令,以及在已打开的 GUI session 里跑"
-        "上述只读 op"
+        + "\n   Vivado 2019.x 在这种路径下新建工程、打开工程、综合、实现、仿真,"
+        "或者 cd 进去时,可能崩溃(日志里会出现 TclStackFree)。"
+        "\n   请把工程放到纯英文路径,例如 C:/vivado_work。"
+        "\n   只查看波形和报告不受影响。"
     )
 
 
@@ -134,32 +127,25 @@ async def start_session(
     timeout: int = 120,
     ctx: Context = None,
 ) -> str:
-    """启动一个新的 Vivado 会话。
+    """启动 Vivado，或连接已经打开的 Vivado。
 
-    三种模式：
-    - ``"gui"`` (默认) — MCP 自动 spawn ``vivado -mode gui``，你能看到 Vivado 图标
-      并实时观察 Tcl Console / Block Design / 波形等 GUI 内容。首次使用会自动
-      通过 ``-source`` 注入 TCP server，或先运行一次 ``vivado-mcp install`` 持久化。
-    - ``"tcl"`` — ``vivado -mode tcl`` 无头子进程（无 GUI，适合 CI / 批处理）。
-    - ``"attach"`` — 连接到用户已手动打开的 Vivado GUI（需先运行 ``vivado-mcp install``
-      让 init.tcl 自动开启 TCP server）。
+    三种连接方式：
+    - ``"gui"``（默认）— 端口上已有 Vivado 就连接它，没有就启动一个带界面的。
+      用户能实时看到 Tcl Console、Block Design 和波形。
+    - ``"tcl"`` — 启动没有界面的 Vivado，适合批处理。
+    - ``"attach"`` — 只连接用户自己打开的 Vivado，不会启动新的。需要事先运行过
+      ``vivado-mcp install``，并且 Vivado 是在那之后打开的。
 
-    每个 session_id 对应一个独立的会话句柄；同 session_id 再次调用会复用现有会话
-    (会话模式自动复用)。**多开独立 GUI 实例**见下方 ``port`` 说明。
+    用同一个 session_id 再次调用会复用现有会话。
 
     Args:
         session_id: 会话标识符，默认 "default"。
         mode: ``"gui"`` / ``"tcl"`` / ``"attach"``，默认 ``"gui"``。
-        port: TCP 端口语义(B 方案):
-            - ``gui`` 默认 ``9999``：先 probe 9999，命中现有 vmcp server 则直接复用/
-              attach(单 GUI 自动复用，也避免抢端口产生孤儿)；无则 spawn 并绑 9999。
-            - **多开独立实例**：传 ``port=0`` 自动分配一个空闲端口启动全新实例(零手动
-              配端口、跳过 probe)，或给不同端口的显式值。注意:不传 port 时即便换
-              session_id 也会 probe/attach 到 9999 的同一个 GUI(不会自动多开)，要独立
-              实例就传 ``port=0`` 或显式不同端口。
-            - ``attach`` 模式：要连接的现有 GUI 的显式端口(默认 9999)。
-        vivado_path: 可选，自定义 Vivado 可执行文件路径。留空则自动检测。
-        timeout: 启动超时秒数，GUI 模式建议 120+。默认 120。
+        port: 连接用的端口，默认 9999；``tcl`` 方式不使用。只换 session_id 不换端口，
+            连到的仍是同一个 Vivado。需要独立的 Vivado 时传 ``port=0``（自动分配空闲
+            端口），端口被别的程序占用时也这样做。
+        vivado_path: 可选，Vivado 可执行文件的路径。留空则自动查找。
+        timeout: 最多等待的秒数，默认 120。``gui`` 方式建议不低于 120。
     """
     manager = _get_manager(ctx)
 
@@ -173,14 +159,20 @@ async def start_session(
             port=int(port),
         )
         status = session.status_dict()
+        attached = status["mode"] == "attach"
+        if attached:
+            # 连上的不一定是配置里的那个 Vivado,只写它自己报告的版本
+            vivado = f"Vivado {status.get('vivado_version') or ''}".rstrip() + "（你自己打开的）"
+        else:
+            vivado = f"Vivado: {status['vivado_path']}"
         ascii_warn = _check_ascii_paths(
-            status.get("vivado_path") or vivado_path, status.get("cwd")
+            None if attached else status["vivado_path"], status.get("cwd")
         )
         # MCP 自己 spawn 的 Vivado 已去掉该变量,只有 attach 外部进程才可能受影响
-        curdir_warn = _check_win_curdir_policy() if status["mode"] == "attach" else ""
+        curdir_warn = _check_win_curdir_policy() if attached else ""
         return (
             f"会话 '{session_id}' 已就绪（mode={status['mode']}）。\n"
-            f"Vivado: {status['vivado_path']}\n"
+            f"{vivado}\n"
             f"状态: {status['state']}\n\n"
             f"--- 启动信息 ---\n{banner}"
             f"{ascii_warn}"

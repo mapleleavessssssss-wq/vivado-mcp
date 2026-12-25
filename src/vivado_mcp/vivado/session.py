@@ -12,12 +12,16 @@ subprocess 实现（两种会话模式之一）。负责：
 import asyncio
 import collections
 import logging
+import re
 import time
+from collections.abc import Iterable
 
+from vivado_mcp.config import spawn_error_message, vivado_not_found_message
 from vivado_mcp.vivado.base_session import (
     BaseSession,
     SessionBusyError,
     SessionState,
+    closing_message,
     kill_process_tree,
     vivado_child_env,
 )
@@ -27,6 +31,8 @@ from vivado_mcp.vivado.tcl_utils import (
     decode_vivado_output,
     generate_sentinel,
     make_sentinel_pattern,
+    require_command,
+    stderr_marker,
     wrap_command,
 )
 
@@ -34,11 +40,23 @@ logger = logging.getLogger(__name__)
 
 # stderr 缓冲区保留的最近行数（避免内存无限增长）
 _STDERR_RING_SIZE = 200
+# 出错时等 stderr 标记的上限。它和 stdout 是两条管道,可能晚到一点。
+_STDERR_WAIT = 1.0
+_STDERR_MARKER_RE = re.compile(r"<<<(VMCP_[0-9a-f]+)_STDERR>>>")
+# 启动失败或进程退出时,报错里附的输出上限。
+_DIAG_LINES = 30
+_DIAG_CHARS = 4000
+_EXIT_WAIT_TIMEOUT = 2.0  # 管道断开后等进程退出、拿退出码的上限
 
 # 管道单行上限。asyncio 默认 64KB,而 Tcl 列表整个打在一行,get_cells 之类很容易超过。
 # 超限时 readline 抛异常,剩下的输出留在管道里混进下一条命令;stderr 的读取任务也会
 # 退出,管道写满后 Vivado 卡住。结果本来就要完整收进内存,所以放宽到实际不会触及。
 _PIPE_LINE_LIMIT = 1 << 30
+
+
+def _tail(lines: Iterable[str]) -> str:
+    """最后若干行,限制总长度:一行也可能有几十万字符。"""
+    return "\n".join(list(lines)[-_DIAG_LINES:])[-_DIAG_CHARS:]
 
 
 class SubprocessSession(BaseSession):
@@ -61,6 +79,14 @@ class SubprocessSession(BaseSession):
             maxlen=_STDERR_RING_SIZE
         )
         self._stderr_task: asyncio.Task | None = None
+        # 最近一条执行完的命令:(sentinel, 它自己的 stderr)
+        self._stderr_batch: tuple[str, list[str]] = ("", [])
+        self._stderr_arrived = asyncio.Event()
+
+    @property
+    def exit_code(self) -> int | None:
+        """外层进程的退出码。尚未退出时为 None。"""
+        return self._process.returncode if self._process is not None else None
 
     @property
     def mode(self) -> str:
@@ -88,6 +114,10 @@ class SubprocessSession(BaseSession):
         if self.is_alive:
             return f"会话 '{self.session_id}' 已在运行中。"
 
+        if not self.vivado_path:
+            self._state = SessionState.ERROR
+            raise RuntimeError(vivado_not_found_message())
+
         self._closing = False
         self._state = SessionState.STARTING
         logger.info("启动 Vivado 会话 '%s': %s", self.session_id, self.vivado_path)
@@ -105,7 +135,7 @@ class SubprocessSession(BaseSession):
             )
         except (OSError, FileNotFoundError) as e:
             self._state = SessionState.ERROR
-            raise RuntimeError(f"无法启动 Vivado: {e}") from e
+            raise RuntimeError(spawn_error_message(self.vivado_path, e)) from e
 
         # 等待 Vivado 启动完成（读取初始横幅）
         banner = await self._read_startup_banner(timeout)
@@ -131,17 +161,56 @@ class SubprocessSession(BaseSession):
                 if not raw:
                     break
                 line = decode_vivado_output(raw).rstrip("\r\n")
+                marker = _STDERR_MARKER_RE.search(line)
+                if marker:
+                    # 命令可能没写换行,标记前面还有它的内容
+                    line = line[: marker.start()]
                 if line:
                     self._stderr_buffer.append(line)
+                if marker:
+                    self._stderr_batch = (marker.group(1), list(self._stderr_buffer))
+                    self._stderr_buffer.clear()
+                    self._stderr_arrived.set()
         except asyncio.CancelledError:
             pass
         except Exception as e:
             logger.debug("[%s] stderr drain exception: %s", self.session_id, e)
 
-    def _recent_stderr(self, max_lines: int = 30) -> str:
-        """返回 stderr 缓冲区最近 N 行，用于失败时附加诊断。"""
-        lines = list(self._stderr_buffer)[-max_lines:]
-        return "\n".join(lines)
+    async def _stderr_of(self, sentinel: str) -> str:
+        """这条命令自己写的 stderr。标记没到就等一下,等不到时返回目前收到的。"""
+        deadline = time.monotonic() + _STDERR_WAIT
+        while self._stderr_batch[0] != sentinel:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or self._stderr_task is None or self._stderr_task.done():
+                return _tail(self._stderr_buffer)
+            self._stderr_arrived.clear()
+            try:
+                await asyncio.wait_for(self._stderr_arrived.wait(), timeout=remaining)
+            except asyncio.TimeoutError:
+                pass
+        return _tail(self._stderr_batch[1])
+
+    async def _exit_details(self, output: Iterable[str]) -> str:
+        """进程退出时的说明:退出码,加上 stdout 和 stderr 的末尾。
+
+        授权、环境这类错误 Vivado 多半写在 stdout,只看 stderr 会漏掉原因。
+        """
+        assert self._process is not None
+        try:
+            await asyncio.wait_for(self._process.wait(), timeout=_EXIT_WAIT_TIMEOUT)
+        except asyncio.TimeoutError:
+            pass
+        code = self.exit_code
+        text = f"退出码 {'未知' if code is None else code}。"
+        stdout_tail = clean_output(_tail(output))
+        stderr_tail = _tail(self._stderr_buffer)
+        if stdout_tail:
+            text += f"\n--- 最后的输出 ---\n{stdout_tail}"
+        if stderr_tail:
+            text += f"\n--- stderr ---\n{stderr_tail}"
+        if not stdout_tail and not stderr_tail:
+            text += "Vivado 没有留下任何输出。"
+        return text
 
     async def _read_startup_banner(self, timeout: float) -> str:
         """读取 Vivado 启动时的初始输出（横幅）。
@@ -155,7 +224,10 @@ class SubprocessSession(BaseSession):
         probe = wrap_command('puts "VMCP_READY"', sentinel)
         assert self._process and self._process.stdin and self._process.stdout
         self._process.stdin.write(probe.encode("utf-8"))
-        await self._process.stdin.drain()
+        try:
+            await self._process.stdin.drain()
+        except ConnectionError:
+            pass  # 进程已经退出,下面读到 EOF 时会说明原因
 
         lines: list[str] = []
         try:
@@ -171,7 +243,6 @@ class SubprocessSession(BaseSession):
                 )
                 if not raw:
                     # EOF — 进程意外退出
-                    stderr_out = ""
                     if self._process.stderr:
                         try:
                             stderr_out = decode_vivado_output(
@@ -179,10 +250,11 @@ class SubprocessSession(BaseSession):
                                     self._process.stderr.read(), timeout=2.0
                                 )
                             )
+                            self._stderr_buffer.extend(stderr_out.splitlines())
                         except asyncio.TimeoutError:
                             pass
                     raise RuntimeError(
-                        f"Vivado 进程意外退出。stderr: {stderr_out}"
+                        f"Vivado 启动后就退出了,{await self._exit_details(lines)}"
                     )
 
                 line = decode_vivado_output(raw).rstrip("\r\n")
@@ -194,9 +266,11 @@ class SubprocessSession(BaseSession):
 
         except asyncio.TimeoutError:
             self._state = SessionState.ERROR
+            tail = clean_output(_tail(lines))
             raise RuntimeError(
                 f"Vivado 启动超时（{timeout}s）。"
                 "请检查 Vivado 路径是否正确，或尝试增大超时值。"
+                + (f"\n--- 最后的输出 ---\n{tail}" if tail else "Vivado 还没有任何输出。")
             )
 
         return clean_output("\n".join(lines))
@@ -218,18 +292,22 @@ class SubprocessSession(BaseSession):
             TclResult 包含输出文本、返回码和错误标志。
 
         Raises:
+            ValueError: 命令是空的。
             RuntimeError: 会话未启动或已停止。
             SessionBusyError: 上一条超时的命令还没返回,本次命令未发送。
             asyncio.TimeoutError: 命令执行超时。
         """
-        if self._closing or not self.is_alive:
+        require_command(tcl_command)
+        if self._closing:
+            raise RuntimeError(closing_message(self.session_id))
+        if not self.is_alive:
             raise RuntimeError(
-                f"会话 '{self.session_id}' 正在关闭或未运行。请先调用 start_session。"
+                f"会话 '{self.session_id}' 未运行。请先调用 start_session。"
             )
 
         async with self._lock:
             if self._closing:
-                raise RuntimeError(f"会话 '{self.session_id}' 正在关闭，拒绝执行新命令。")
+                raise RuntimeError(closing_message(self.session_id))
             if self._inflight_task is not None and not self._inflight_task.done():
                 raise SessionBusyError(
                     f"会话 '{self.session_id}' 的上一条命令仍在执行。"
@@ -300,7 +378,8 @@ class SubprocessSession(BaseSession):
             raw = await self._process.stdout.readline()
             if not raw:
                 raise RuntimeError(
-                    f"Vivado 进程意外终止（会话 '{self.session_id}'）。"
+                    f"Vivado 进程意外终止（会话 '{self.session_id}'），"
+                    f"{await self._exit_details(output_lines)}"
                 )
 
             line = decode_vivado_output(raw).rstrip("\r\n")
@@ -309,6 +388,10 @@ class SubprocessSession(BaseSession):
             if m:
                 return_code = int(m.group(1))
                 break
+
+            # stderr 被并进 stdout 时会在这里看到标记
+            if stderr_marker(sentinel) in line:
+                continue
 
             # 过滤掉 sentinel 相关的内部变量设置行
             if not line.startswith("VMCP_ERR:"):
@@ -322,13 +405,9 @@ class SubprocessSession(BaseSession):
 
         # B5 修复：出错时附加 stderr 最近几行，帮助 AI 看到完整错误原因
         if is_error:
-            stderr_tail = self._recent_stderr(max_lines=30)
+            stderr_tail = await self._stderr_of(sentinel)
             if stderr_tail and stderr_tail not in output:
-                output = (
-                    f"{output}\n--- stderr (最近 30 行) ---\n{stderr_tail}"
-                    if output
-                    else f"--- stderr (最近 30 行) ---\n{stderr_tail}"
-                )
+                output = f"{output}\n--- stderr ---\n{stderr_tail}".lstrip("\n")
 
         logger.debug(
             "[%s] 结果: rc=%d, output=%d chars",
@@ -346,11 +425,15 @@ class SubprocessSession(BaseSession):
 
         先发送 exit 命令，超时后 kill。
         """
-        if not self._process:
+        # 服务端退出时可能和用户的 stop_session 同时进行,先完成的会把 _process 清掉
+        process = self._process
+        if not process:
             return
 
+        busy = self._inflight_task is not None and not self._inflight_task.done()
         # 启动途中被取消时 Vivado 还不会处理 exit，不必等它自己退
-        grace = 0 if self._state is SessionState.STARTING else timeout
+        starting = self._state is SessionState.STARTING
+        grace = 0 if starting or (busy and self.exiting) else timeout
 
         # 在第一次 await 前关闭命令入口。execute 在锁内再次检查该标志，
         # 因而即使它已通过外层存活检查，也不能在 stop 开始后发送命令。
@@ -371,30 +454,28 @@ class SubprocessSession(BaseSession):
         if inflight is None or inflight.done():
             # 无在途 reader 时与 execute 共用同一把锁，完整保护 exit 的发送。
             async with self._lock:
-                if self.is_alive and self._process.stdin:
+                if process.returncode is None and process.stdin:
                     try:
-                        self._process.stdin.write(b"exit\n")
-                        await self._process.stdin.drain()
+                        process.stdin.write(b"exit\n")
+                        await process.stdin.drain()
                     except (BrokenPipeError, ConnectionResetError, OSError):
                         pass  # 进程可能已退出
 
         # 等待进程退出
-        if self.is_alive:
+        if process.returncode is None:
             try:
-                await asyncio.wait_for(
-                    self._process.wait(), timeout=grace
-                )
+                await asyncio.wait_for(process.wait(), timeout=grace)
             except asyncio.TimeoutError:
                 logger.warning(
                     "Vivado 会话 '%s' 未在 %ss 内退出，强制终止。",
                     self.session_id, grace,
                 )
                 try:
-                    await kill_process_tree(self._process, self._process.pid, timeout)
+                    await kill_process_tree(process, process.pid, timeout)
                 except asyncio.TimeoutError:
                     logger.warning(
                         "Vivado 进程 PID=%s 未在 %ss 内退出，可能仍在后台",
-                        self._process.pid, timeout,
+                        process.pid, timeout,
                     )
 
         self._state = SessionState.STOPPED

@@ -156,3 +156,10 @@ def test_ip_status_and_lock_status_columns_located_by_header():
     rep = parse_ip_status(raw)
     assert [ip.name for ip in rep.ips] == ["fifo_0", "fifo_1"]
     assert [ip.name for ip in rep.locked] == ["fifo_0"]
+
+
+def test_locked_advice_points_to_the_reason():
+    """锁定多半是版本旧,应当升级;IS_LOCKED 不该直接改。"""
+    text = format_ip_status_report(parse_ip_status(SAMPLE_MIXED))
+    assert "set_property IS_LOCKED" not in text
+    assert "report_ip_status" in text and "upgrade_ip" in text

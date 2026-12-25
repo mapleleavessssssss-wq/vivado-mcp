@@ -1,6 +1,6 @@
-"""CRITICAL WARNING 快照与差分工具。
+"""错误和严重警告(CRITICAL WARNING)的快照与对比。
 
-用途:每次调用 ``get_critical_warnings`` 后,把当次 CW 列表持久化成 JSON 快照;
+用途:每次调用 ``get_critical_warnings`` 后,把当次的错误和严重警告存成 JSON 快照;
 下一次如果用户启用 ``compare_with_last``,读上次快照与本次对比,报告:
 
 - 已消除 (resolved):上次有这次没 —— 告诉用户"你修对了"
@@ -40,7 +40,7 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class WarningDiff:
-    """两次 CW 快照的差分结果。
+    """两次运行的对比结果。
 
     - ``resolved``:上次有这次没 → 已消除
     - ``newly_added``:这次有上次没 → 新出现
@@ -55,7 +55,7 @@ class WarningDiff:
 
 
 # ====================================================================== #
-#  指纹算法:给每条 CW 生成稳定 key,用于集合差集
+#  指纹算法:给每条消息生成稳定 key,用于集合差集
 # ====================================================================== #
 
 # 用于从 message 里剥掉噪声(行号、时间戳)的正则
@@ -68,7 +68,7 @@ _RE_FILE_LINE = re.compile(r"\[(\S+?\.\w+):\d+\]")
 def _normalize_message(msg: str) -> str:
     """把消息规范化,用于指纹:
 
-    - ``[foo.xdc:15]`` → ``[foo.xdc]`` (去掉行号,避免行号漂移导致误判"新 CW")
+    - ``[foo.xdc:15]`` → ``[foo.xdc]`` (去掉行号,避免行号漂移导致误判"新警告")
     - 压缩多空白
     """
     msg = _RE_FILE_LINE.sub(r"[\1]", msg)
@@ -77,10 +77,10 @@ def _normalize_message(msg: str) -> str:
 
 
 def _fingerprint(cw: CriticalWarning) -> str:
-    """给一条 CW 生成稳定指纹,作为集合 key。
+    """给一条消息生成稳定指纹,作为集合 key。
 
     指纹组成:``warning_id | port | pin | source_file | normalized_message``。
-    ``message`` 先去行号再 hash,这样 XDC 里行号变化不会被误判为"新 CW"。
+    ``message`` 先去行号再 hash,这样 XDC 里行号变化不会被误判为"新警告"。
     消息哈希只取前 16 hex 即可(冲突概率极低,且保持 key 短)。
     """
     norm = _normalize_message(cw.message)
@@ -99,7 +99,7 @@ def _resolve_snapshot_path(run_name: str, project_dir: str | None) -> Path:
     1. ``<project_dir>/.vmcp/last_cw_{run_name}.json`` —— 如果 project_dir 可用且目录可写
     2. ``~/.claude/vivado-mcp/last_cw_{run_name}_{工程目录哈希}.json`` —— 兜底;
        这个目录由所有工程共用,不加哈希会读到别的工程的快照。工程目录未知时不带哈希,
-       这种快照分不清属于谁,调用方不能拿它做差分
+       这种快照分不清属于谁,调用方不能拿它做对比
 
     目录不存在会自动 ``mkdir(exist_ok=True, parents=True)``。
     ``project_dir`` 创建失败(只读/不存在等)时静默降级到 fallback,保证快照逻辑
@@ -118,7 +118,7 @@ def _resolve_snapshot_path(run_name: str, project_dir: str | None) -> Path:
             return vmcp_dir / filename
         except (OSError, PermissionError) as e:
             logger.warning(
-                "项目目录 %s 不可写,快照降级到 ~/.claude/vivado-mcp/: %s",
+                "工程目录 %s 不可写,快照降级到 ~/.claude/vivado-mcp/: %s",
                 project_dir,
                 e,
             )
@@ -140,7 +140,7 @@ def _report_to_dict(report: WarningReport) -> dict:
     """把 WarningReport 打包成可 JSON 化的 dict。
 
     只保留"未来做 diff 需要用到"的信息:计数 + 分组 metadata。真正用来算 diff
-    的是和 report 一起写入的 raw_cws(原始 CW 列表),见 ``snapshot_cw``。
+    的是和 report 一起写入的 raw_cws(原始严重警告列表),见 ``snapshot_cw``。
     """
     return {
         "errors": report.errors,
@@ -173,7 +173,7 @@ def _list_to_raw_cws(data: list[dict]) -> list[CriticalWarning]:
                 )
             )
         except (ValueError, TypeError) as e:
-            logger.warning("快照中某条 CW 反序列化失败,已跳过: %s", e)
+            logger.warning("快照中某条记录反序列化失败,已跳过: %s", e)
     return result
 
 
@@ -187,25 +187,41 @@ def snapshot_cw(
     raw_cws: list[CriticalWarning],
     run_name: str,
     project_dir: str | None,
+    log_id: str = "",
+    raw_errors: list[CriticalWarning] | None = None,
+    complete: bool = True,
 ) -> Path:
-    """把当次 CW 原始列表 + 报告快照写入 JSON 文件。
+    """把当次的错误、严重警告和计数写入 JSON 文件。
 
     Args:
         report: 本次生成的 WarningReport(计数 + 分组)。
-        raw_cws: 本次 parse_critical_warnings 得到的原始 CW 列表
+        raw_cws: 本次 parse_critical_warnings 得到的原始严重警告列表
             (diff 要用它来算指纹,不能只拿分组后的 message_template)。
         run_name: run 名(如 impl_1 / synth_1),作为文件名后缀。
-        project_dir: Vivado 项目目录,可为 None(走 fallback)。
+        project_dir: Vivado 工程目录,可为 None(走 fallback)。
+        log_id: 本次读的是哪一份日志。run 重跑后日志会变,原来的快照转存为 ``previous``,
+            之后对同一次运行无论查几次,对比的都是上一次运行。
+        raw_errors: 本次的错误列表;None 表示没有记录,对比时会说明。
+        complete: run 是否正常完成。提前中止的 run 日志不全,对比时不能据此下结论。
 
     Returns:
         实际写入的 Path,调用方可以据此提示用户"快照已保存到 xxx"。
     """
     path = _resolve_snapshot_path(run_name, project_dir)
+    old = _read_payload(path)
+    if old and log_id and old.get("log_id") == log_id:
+        previous = old.get("previous")
+    else:
+        previous = {k: v for k, v in old.items() if k != "previous"} if old else None
     payload = {
         "version": 1,
         "run_name": run_name,
+        "log_id": log_id,
+        "previous": previous,
         "report": _report_to_dict(report),
         "raw_cws": _raw_cws_to_list(raw_cws),
+        "raw_errors": None if raw_errors is None else _raw_cws_to_list(raw_errors),
+        "complete": complete,
     }
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2),
@@ -214,22 +230,47 @@ def snapshot_cw(
     return path
 
 
-def load_snapshot(
-    run_name: str, project_dir: str | None
-) -> tuple[WarningReport | None, list[CriticalWarning]]:
-    """读上次快照,不存在或损坏返回 ``(None, [])``。
-
-    Returns:
-        (report, raw_cws) —— 其中 raw_cws 是做 diff 需要的原始列表。
-    """
-    path = _resolve_snapshot_path(run_name, project_dir)
+def _read_payload(path: Path) -> dict | None:
+    """读快照文件;不存在或损坏返回 None。"""
     if not path.exists():
-        return None, []
-
+        return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         logger.warning("读取快照 %s 失败: %s", path, e)
+        return None
+    if not isinstance(payload, dict):
+        logger.warning("快照 %s 结构异常: 顶层不是对象", path)
+        return None
+    return payload
+
+
+def is_same_run(run_name: str, project_dir: str | None, log_id: str) -> bool:
+    """快照存的就是这份日志,说明 run 从上次查询之后没有重跑过。"""
+    payload = _read_payload(_resolve_snapshot_path(run_name, project_dir))
+    return bool(log_id) and payload is not None and payload.get("log_id") == log_id
+
+
+def _previous_payload(run_name: str, project_dir: str | None, log_id: str) -> dict | None:
+    """上一次运行的快照内容。快照就是本次运行自己时,取再上一次的。"""
+    payload = _read_payload(_resolve_snapshot_path(run_name, project_dir))
+    if payload and log_id and payload.get("log_id") == log_id:
+        payload = payload.get("previous")
+    return payload if isinstance(payload, dict) else None
+
+
+def load_snapshot(
+    run_name: str, project_dir: str | None, log_id: str = ""
+) -> tuple[WarningReport | None, list[CriticalWarning]]:
+    """读上一次运行的快照,不存在或损坏返回 ``(None, [])``。
+
+    ``log_id`` 和快照相同时,快照就是本次运行自己,这时返回再上一次运行的。
+
+    Returns:
+        (report, raw_cws) —— 其中 raw_cws 是做 diff 需要的原始列表。
+    """
+    payload = _previous_payload(run_name, project_dir, log_id)
+    if payload is None:
         return None, []
 
     try:
@@ -247,17 +288,35 @@ def load_snapshot(
         )
         return report, raw_cws
     except (KeyError, ValueError, TypeError) as e:
-        logger.warning("快照 %s 结构异常: %s", path, e)
+        logger.warning("%s 的快照结构异常: %s", run_name, e)
         return None, []
+
+
+def load_previous_errors(
+    run_name: str, project_dir: str | None, log_id: str = ""
+) -> tuple[list[CriticalWarning] | None, bool]:
+    """读上一次运行的错误列表,以及那次运行是否正常完成。
+
+    旧版本的快照只有错误条数,没有内容:条数是 0 时返回空列表,否则返回 None。
+    """
+    payload = _previous_payload(run_name, project_dir, log_id) or {}
+    report = payload.get("report")
+    count = report.get("errors") if isinstance(report, dict) else None
+    raw = payload.get("raw_errors")
+    if isinstance(raw, list):
+        errors = _list_to_raw_cws(raw)
+    else:
+        errors = [] if count == 0 else None
+    return errors, bool(payload.get("complete", count == 0))
 
 
 def diff_warnings(
     prev_cws: list[CriticalWarning],
     curr_cws: list[CriticalWarning],
 ) -> WarningDiff:
-    """按指纹对比两次 CW 列表,分出 resolved / newly_added / persistent。
+    """按指纹对比两次的列表,分出 resolved / newly_added / persistent。
 
-    同一指纹在同一列表里可能出现多次(同类 CW 多条),我们按"出现次数"的集合差
+    同一指纹在同一列表里可能出现多次(同类警告多条),我们按"出现次数"的集合差
     处理:
 
     - prev 有 3 条,curr 有 1 条 → resolved 得 2 条(减少的)
@@ -322,70 +381,72 @@ def _group_summary_line(group: WarningGroup, prefix: str) -> str:
     )
 
 
-def format_diff_report(diff: WarningDiff) -> str:
-    """把 WarningDiff 渲染成中文 markdown 片段。
+def _conclusion(kind: str, diff: WarningDiff, complete: bool, prev_complete: bool) -> str:
+    """一类消息的结论。提前中止的 run 日志不全,少了或多了都可能只是执行到的步骤不同。"""
+    gone, new, left = len(diff.resolved), len(diff.newly_added), len(diff.persistent)
+    if not (gone or new or left):
+        return f"两次都没有{kind}。"
+    if not gone and not new:
+        return f"{kind}和上次相同，这次修改没有解决它们。"
+    parts = []
+    if gone and not complete:
+        parts.append(
+            f"有 {gone} 条{kind}没有再出现，但这次运行没有完成，"
+            "可能只是还没执行到那一步，不能当作已解决。"
+        )
+    elif gone and not left and not new:
+        parts.append(f"上次的 {gone} 条{kind}都已消除。")
+    elif gone and not new:
+        parts.append(f"已消除 {gone} 条{kind}，还剩 {left} 条，修复方向正确。")
+    elif gone:
+        parts.append(f"{kind}有消除也有新增，请逐条核对新出现的部分。")
+    if new and not prev_complete:
+        parts.append(
+            f"新出现 {new} 条{kind}。上次运行没有完成，"
+            "它们可能是上次还没执行到，不一定是这次修改引起的。"
+        )
+    elif new and (not gone or not complete):
+        parts.append(f"新出现 {new} 条{kind}，请检查最近的修改。")
+    return "".join(parts)
 
-    输出格式示例::
 
-        === CW 差分报告(对比上次快照)===
-        修复效果:已消除 3 条 / 新出现 1 条 / 仍存在 8 条
-
-        [-] 已消除(3):
-          - [Vivado 12-1411] (3 次) — GT_PIN_CONFLICT
-        [+] 新出现(1):
-          - [Vivado 18-5014] (1 次) — UNKNOWN
-        [=] 仍存在(8):
-          - [Vivado 12-1395] (8 次) — UNKNOWN
-
-    消除的要放在最前面,强化用户"修对了"的正反馈。
-    """
-    lines: list[str] = []
-    lines.append("=== CW 差分报告(对比上次快照)===")
-    lines.append(
-        f"修复效果:已消除 {len(diff.resolved)} 条 / "
-        f"新出现 {len(diff.newly_added)} 条 / "
+def _diff_section(kind: str, diff: WarningDiff) -> list[str]:
+    """一类消息的条数和分组列表。"""
+    lines = [
+        f"{kind}: 已消除 {len(diff.resolved)} 条 / 新出现 {len(diff.newly_added)} 条 / "
         f"仍存在 {len(diff.persistent)} 条"
-    )
+    ]
+    for mark, label, items in (
+        ("-", "已消除", diff.resolved),
+        ("+", "新出现", diff.newly_added),
+        ("=", "仍存在", diff.persistent),
+    ):
+        if items:
+            lines.append(f"[{mark}] {label}({len(items)}):")
+            lines.extend(_group_summary_line(g, f"{mark} ") for g in group_warnings(items))
+    return lines
 
-    # 消除的(按 warning_id 聚合展示)
-    if diff.resolved:
-        lines.append("")
-        resolved_groups = group_warnings(diff.resolved)
-        lines.append(f"[-] 已消除({len(diff.resolved)}):")
-        for g in resolved_groups:
-            lines.append(_group_summary_line(g, "- "))
-        lines.append("  → 修复生效,继续保持。")
-    else:
-        # 显式告诉用户"啥都没消除",避免他以为差分没跑
-        lines.append("")
-        lines.append("[-] 已消除(0):(无)")
 
-    # 新出现的(需要警告)
-    if diff.newly_added:
-        lines.append("")
-        new_groups = group_warnings(diff.newly_added)
-        lines.append(f"[+] 新出现({len(diff.newly_added)}):")
-        for g in new_groups:
-            lines.append(_group_summary_line(g, "+ "))
-        lines.append("  !! 这些是改动后才冒出来的,检查最近的修改是否引入了新问题。")
+def format_diff_report(
+    diff: WarningDiff,
+    error_diff: WarningDiff | None = None,
+    *,
+    errors_note: str = "",
+    complete: bool = True,
+    prev_complete: bool = True,
+) -> str:
+    """把对比结果写成中文,错误和严重警告分别给结论。
 
-    # 仍存在的
-    if diff.persistent:
-        lines.append("")
-        persist_groups = group_warnings(diff.persistent)
-        lines.append(f"[=] 仍存在({len(diff.persistent)}):")
-        for g in persist_groups:
-            lines.append(_group_summary_line(g, "= "))
-
-    # 终极判语
-    lines.append("")
-    if not diff.resolved and not diff.newly_added:
-        lines.append("结论:CW 列表与上次完全一致,本次修改未对 CW 造成影响。")
-    elif diff.resolved and not diff.newly_added:
-        lines.append("结论:CW 只减不增,修复方向正确。")
-    elif diff.newly_added and not diff.resolved:
-        lines.append("结论:出现了新 CW 但没消除任何旧 CW,建议回滚检查。")
-    else:
-        lines.append("结论:有消除也有新增,逐条核对 [+] 分组是否是预期变化。")
-
+    ``error_diff`` 为 None 时用 ``errors_note`` 说明为什么不能对比错误。
+    """
+    lines = ["=== 与上一次运行的对比 ==="]
+    conclusions = []
+    if error_diff is not None:
+        lines += [*_diff_section("错误", error_diff), ""]
+        conclusions.append(_conclusion("错误", error_diff, complete, prev_complete))
+    elif errors_note:
+        lines += [f"错误: {errors_note}", ""]
+    lines += [*_diff_section("严重警告", diff), "", "结论:"]
+    conclusions.append(_conclusion("严重警告", diff, complete, prev_complete))
+    lines.extend(f"- {text}" for text in conclusions)
     return "\n".join(lines)

@@ -4,11 +4,13 @@
 
 **只修**这两类(其他问题太依赖人工判断,坚决不自动改):
 - MISSING_IOSTANDARD —— 在 PACKAGE_PIN 行之后插入 IOSTANDARD 语句
-- CLOCK_NO_PERIOD    —— 仅当 board 已知时补 -period(未知板跳过)
+- CLOCK_NO_PERIOD    —— 仅当 board 已知,且时钟端口就绑在该板的板载时钟引脚上时补 -period
 
 **绝对不碰**:
 - PIN_CONFLICT / PIN_CONFLICT_CROSS_FILE —— 不知道哪条是对的
+- 差分对的 IOSTANDARD —— 要用 LVDS_25、DIFF_SSTL15 这类差分标准,补单端电平会让布局报错
 - DUPLICATE_PORT —— 后者覆盖前者,但可能是用户故意(多板复用)
+- 其他时钟的周期 —— 以太网、摄像头等外部时钟的频率从板卡名推不出来
 - FILE_NOT_FOUND —— 没文件没法修
 """
 
@@ -16,30 +18,38 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from pathlib import Path
 
-from vivado_mcp.analysis.xdc_linter import LintIssue, lint_xdc_files
+from vivado_mcp.analysis.xdc_linter import LintIssue, differential_partner, lint_xdc_files
 from vivado_mcp.analysis.xdc_parser import (
+    _GET_PORTS_TOKEN,
+    _clean_port,
     _ends_with_continuation,
+    _logical_lines,
+    _normalize_command,
     _read_xdc_text,
     _split_physical_lines,
     _strip_comment,
+    parse_xdc_file,
 )
 
 logger = logging.getLogger(__name__)
 
 # 板卡 profile:已知板的常用 IOSTANDARD + 时钟频率
 # 加新板时:iostd 按板上 bank 电压(3.3V→LVCMOS33,2.5V→LVCMOS25,1.8V→LVCMOS18);
-# clock_period_ns = 1000 / 频率MHz;clock_port_name 匹配 XDC 里常用端口名。
+# clock_period_ns = 1000 / 频率MHz;clock_pin 是板载时钟所在的 FPGA 引脚。
+# 引脚核对自 Digilent 的 Master XDC(github.com/Digilent/digilent-xdc),
+# kc705 核对自 litex-boards 的 xilinx_kc705.py(差分时钟的 P 端)。
 BOARD_PROFILES: dict[str, dict] = {
-    "basys3":   {"iostd": "LVCMOS33", "clock_period_ns": 10.0},   # 100 MHz
-    "nexys-a7": {"iostd": "LVCMOS33", "clock_period_ns": 10.0},   # 100 MHz
-    "arty-a7":  {"iostd": "LVCMOS33", "clock_period_ns": 10.0},   # 100 MHz
-    "zybo":     {"iostd": "LVCMOS33", "clock_period_ns": 8.0},    # 125 MHz
-    "kc705":    {"iostd": "LVCMOS25", "clock_period_ns": 5.0},    # 200 MHz
+    "basys3":   {"iostd": "LVCMOS33", "clock_period_ns": 10.0, "clock_pin": "W5"},   # 100 MHz
+    "nexys-a7": {"iostd": "LVCMOS33", "clock_period_ns": 10.0, "clock_pin": "E3"},   # 100 MHz
+    "arty-a7":  {"iostd": "LVCMOS33", "clock_period_ns": 10.0, "clock_pin": "E3"},   # 100 MHz
+    "zybo":     {"iostd": "LVCMOS33", "clock_period_ns": 8.0, "clock_pin": "L16"},   # 125 MHz
+    "kc705":    {"iostd": "LVCMOS25", "clock_period_ns": 5.0, "clock_pin": "AD12"},  # 200 MHz
 }
 
 DEFAULT_IOSTD = "LVCMOS33"  # 未知板时的兜底
@@ -84,8 +94,23 @@ def _iostd_for_board(board: str) -> str:
     return BOARD_PROFILES.get(board.lower(), {}).get("iostd", DEFAULT_IOSTD)
 
 
-def _clock_period_for_board(board: str) -> float | None:
-    return BOARD_PROFILES.get(board.lower(), {}).get("clock_period_ns")
+_CLOCK_PORT_RE = re.compile(
+    r"create_clock\b[^;]*\[\s*get_ports\s+" + _GET_PORTS_TOKEN + r"\s*\]", re.IGNORECASE
+)
+
+
+def _clock_port(issue: LintIssue) -> str:
+    """create_clock 所在行指向的端口;不是单个端口时返回空字符串。"""
+    try:
+        text = _read_xdc_text(issue.file)[0]
+    except OSError as e:
+        logger.warning("读取 %s 失败,无法确认 create_clock 的端口: %s", issue.file, e)
+        return ""
+    for start, _, line in _logical_lines(text):
+        if start == issue.line:
+            m = _CLOCK_PORT_RE.search(_normalize_command(_strip_comment(line)))
+            return _clean_port(m.group(1)) if m else ""
+    return ""
 
 
 def _tag() -> str:
@@ -126,10 +151,10 @@ def _build_iostd_patch(issue: LintIssue, iostd: str) -> Patch | None:
     if issue.line < 1 or issue.line > len(lines):
         return None
     trigger_line = lines[issue.line - 1]
-    # 续行约束(行尾反斜杠):插入点推进到续行链最后一行,避免插进续行中间
-    insert_line = issue.line
-    while insert_line < len(lines) and _ends_with_continuation(lines[insert_line - 1]):
-        insert_line += 1
+    # 跨行约束(行尾反斜杠或花括号换行):插到整条命令的最后一行之后,避免插进命令中间
+    insert_line = next(
+        (end for start, end, _ in _logical_lines(text) if start == issue.line), issue.line
+    )
     # 终端守卫:续行链悬挂到文件末尾(插入点前一行仍以反斜杠结尾)时,
     # Tcl 会把 backslash-newline 折叠成空格,新行被拼进上一条命令变成非法 Tcl
     # —— 拒绝自动修,归入 skipped 由人工处理(与 _build_clock_patch 守卫同款)
@@ -173,9 +198,11 @@ def _build_clock_patch(issue: LintIssue, period_ns: float) -> Patch | None:
     if issue.line < 1 or issue.line > len(lines):
         return None
     original = lines[issue.line - 1]
-    # 续行的 create_clock(行尾反斜杠):就地改写会把注释 tag 拼到反斜杠之后,
-    # 断掉 Tcl 续行结构 —— 拒绝自动修,归入 skipped 由人工处理
-    if _ends_with_continuation(original):
+    # 跨行的 create_clock:就地改写会把注释 tag 拼到命令中间,
+    # 断掉 Tcl 结构 —— 拒绝自动修,归入 skipped 由人工处理
+    if _ends_with_continuation(original) or any(
+        start == issue.line and end > start for start, end, _ in _logical_lines(text)
+    ):
         return None
     # 简单策略:在 "create_clock" 关键字之后插 -period <ns>
     # 已有 -period 的行压根儿不会进这里(lint 不会报)
@@ -206,21 +233,41 @@ def plan_fixes(
 
     lint_report = lint_xdc_files(xdc_paths)
     iostd = _iostd_for_board(board)
-    period = _clock_period_for_board(board)
+    profile = BOARD_PROFILES.get(board.lower())
+    # 同一端口约束多次时后面的生效
+    ports = {
+        c.port: c.pin.upper()
+        for path in xdc_paths if Path(path).is_file() for c in parse_xdc_file(str(path))
+    }
 
     for issue in lint_report.issues:
+        if issue.rule == "IOSTANDARD_NOT_NEEDED":
+            continue
         if issue.rule == "MISSING_IOSTANDARD":
+            if differential_partner(issue.port) in ports:
+                report.skipped.append(replace(issue, message=(
+                    f"端口 {issue.port} 是差分对,要用差分电平标准"
+                    "(如 LVDS_25、DIFF_SSTL15),请按原理图和 Bank 电压手动设置"
+                )))
+                continue
             patch = _build_iostd_patch(issue, iostd)
             if patch is not None:
                 report.patches.append(patch)
             else:
                 report.skipped.append(issue)
         elif issue.rule == "CLOCK_NO_PERIOD":
-            if period is None:
+            if profile is None:
                 # 未知板,不猜 period
                 report.skipped.append(issue)
+                continue
+            port = _clock_port(issue)
+            if ports.get(port) != profile["clock_pin"]:
+                report.skipped.append(replace(issue, port=port, message=(
+                    f"时钟 {port or '(端口不明)'} 没有绑在 {board} 的板载时钟引脚 "
+                    f"{profile['clock_pin']} 上,请按实际频率手动填写 -period"
+                )))
             else:
-                patch = _build_clock_patch(issue, period)
+                patch = _build_clock_patch(issue, profile["clock_period_ns"])
                 if patch is not None:
                     report.patches.append(patch)
                 else:
@@ -324,11 +371,13 @@ def apply_fixes(report: FixReport) -> FixReport:
             _restore_backup(backup, previous)
             continue
 
-        # 临时文件 + os.replace 原子替换,避免写一半进程被杀截断原文件
-        tmp_path = path.with_name(f".{path.name}.tmp")
+        # 临时文件 + os.replace 原子替换,避免写一半进程被杀截断原文件。
+        # 约束文件是符号链接时写到它指向的文件,不把链接换成普通文件
+        target = Path(os.path.realpath(path))
+        tmp_path = target.with_name(f".{target.name}.tmp")
         try:
             tmp_path.write_bytes(new_text.encode(encoding))
-            os.replace(tmp_path, path)
+            os.replace(tmp_path, target)
             modified_files.append(str(path))
         except OSError as e:
             logger.warning("写回 %s 失败: %s", path, e)

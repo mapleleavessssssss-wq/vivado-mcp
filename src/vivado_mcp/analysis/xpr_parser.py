@@ -61,6 +61,7 @@ class XprFile:
     path_resolved: str  # 已解析视图（$PPRDIR 展开为工程目录，规整后的绝对/相对路径）
     is_ip: bool         # 是否为 IP 实例文件（.xci / .bd）
     used_in: tuple[str, ...] = ()  # UsedIn 属性集合（synthesis/implementation/simulation）
+    disabled: bool = False  # 在 Vivado 里被禁用（手动或自动），不参与综合和实现
 
 
 @dataclass(frozen=True)
@@ -226,6 +227,10 @@ def _parse_fileset(fs: ET.Element, macros: dict[str, str]) -> tuple[list[XprFile
             for attr in file_el.findall("./FileInfo/Attr")
             if attr.get("Name") == "UsedIn"
         )
+        disabled = any(
+            attr.get("Name") in ("UserDisabled", "AutoDisabled") and attr.get("Val") == "1"
+            for attr in file_el.findall("./FileInfo/Attr")
+        )
         files.append(XprFile(
             fileset_name=fs_name,
             fileset_type=fs_type,
@@ -233,6 +238,7 @@ def _parse_fileset(fs: ET.Element, macros: dict[str, str]) -> tuple[list[XprFile
             path_resolved=_resolve_path(path_raw, macros),
             is_ip=_is_ip_file(path_raw),
             used_in=used_in,
+            disabled=disabled,
         ))
 
     # TopModule 在 <Config> 下的 <Option Name="TopModule">
@@ -356,6 +362,10 @@ def parse_xpr(file_path: str) -> XprConfig:
 # ====================================================================== #
 
 
+def _disabled_tag(f: XprFile) -> str:
+    return " [已禁用]" if f.disabled else ""
+
+
 def format_xpr(cfg: XprConfig) -> str:
     """将 XprConfig 格式化为人类可读的中文摘要（对齐 get_project_info 风格）。
 
@@ -386,21 +396,30 @@ def format_xpr(cfg: XprConfig) -> str:
     lines.append(f"设计源文件({len(design)} 个):")
     for f in design[:30]:
         tag = " [IP]" if f.is_ip else ""
-        lines.append(f"  {f.path_raw}{tag}")
+        lines.append(f"  {f.path_raw}{tag}{_disabled_tag(f)}")
     if len(design) > 30:
         lines.append(f"  ... 还有 {len(design) - 30} 个文件")
 
     lines.append("")
     lines.append(f"约束文件 XDC({len(constrs)} 个):")
-    for f in constrs[:10]:
-        lines.append(f"  {f.path_raw}")
-    if len(constrs) > 10:
-        lines.append(f"  ... 还有 {len(constrs) - 10} 个文件")
+    # 有多套约束集时每个 run 只用其中一套,混在一起会以为全部生效
+    sets = list(dict.fromkeys(f.fileset_name for f in constrs))
+    for name in sets:
+        members = [f for f in constrs if f.fileset_name == name]
+        indent = "  "
+        if len(sets) > 1:
+            users = "、".join(r.run_id for r in cfg.runs if r.constrs_set == name)
+            lines.append(f"  {name}({f'用于 {users}' if users else '没有 run 使用'}):")
+            indent = "    "
+        for f in members[:10]:
+            lines.append(f"{indent}{f.path_raw}{_disabled_tag(f)}")
+        if len(members) > 10:
+            lines.append(f"{indent}... 还有 {len(members) - 10} 个文件")
 
     lines.append("")
     lines.append(f"仿真文件/testbench({len(sims)} 个):")
     for f in sims[:20]:
-        lines.append(f"  {f.path_raw}")
+        lines.append(f"  {f.path_raw}{_disabled_tag(f)}")
     if len(sims) > 20:
         lines.append(f"  ... 还有 {len(sims) - 20} 个文件")
 

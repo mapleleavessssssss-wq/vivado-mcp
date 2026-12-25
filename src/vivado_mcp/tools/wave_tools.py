@@ -149,17 +149,13 @@ async def set_wave_zoom(
     session_id: str = "default",
     ctx: Context = None,
 ) -> str:
-    """设置波形时间缩放窗口(改 wcfg XML 后 close -force + open 重载)。
+    """设置波形窗口显示的时间范围。
 
-    本地价值(§1.3 条件3 跨命令协议):Vivado 2019.1 无 Tcl zoom 命令，缩放窗存在
-    .wcfg 的 <zoom_setting> 里，要改它再让 XSim 重载。重载顺序极易踩——
-    close 漏 -force 报 [Wavedata 42-26];同名 wcfg 已 open 时直接 open 报 42-52，
-    故必须先 close 再 open。本工具封装这条多步协议。
+    做法是修改 .wcfg 文件里的缩放设置,再让 XSim 关闭并重新打开它。
 
-    ⚠ wcfg 未保存(current_wave_config 的 FILE_PATH 为空)时返回明确错误，要求先
-    save_wave_config——不自动存盘(避免擅自改用户磁盘文件)。
-    ⚠ close_wave_config -force 会丢弃所有未存盘的 live wave prop(含手设的 radix/
-    analog),故先 set_wave_zoom 再 set_wave_analog。
+    - 波形配置要先保存过(save_wave_config);没有保存过时返回错误,不会替你存盘。
+    - 重新打开会丢掉没有保存的显示设置(进制、模拟波形等),所以先调用
+      set_wave_zoom,再调用 set_wave_analog。
 
     Args:
         start_ns: 缩放起始时间(ns)，须 < end_ns。
@@ -167,8 +163,10 @@ async def set_wave_zoom(
         wcfg: 显式 wcfg 磁盘路径；缺省自动解析 current_wave_config。
         session_id: 目标会话 ID。
     """
-    if start_ns >= end_ns:
-        return f"[ERROR] start_ns 须小于 end_ns(收到 start={start_ns}, end={end_ns})。"
+    if not 0 <= start_ns < end_ns < float("inf"):
+        return (
+            f"[ERROR] start_ns 须小于 end_ns,且不能为负(收到 start={start_ns}, end={end_ns})。"
+        )
 
     session = _require_session(ctx, session_id)
     if not session:
@@ -211,7 +209,11 @@ async def set_wave_zoom(
     err = _parse_reload(r2.output)
     if err:
         return f"[ERROR] 重载 wcfg 失败: {err}"
-    return f"[OK] 已设缩放窗 {start_ns}~{end_ns} ns 并重载: {tcl_path}"
+    return (
+        f"[OK] 已设缩放窗 {start_ns}~{end_ns} ns 并重载: {tcl_path}\n"
+        "[注意] 重载会丢掉没有保存的波形改动(新加的信号、进制、模拟显示等)。"
+        "如果刚才有改动没保存,需要重新设置;以后先运行 save_wave_config 再缩放。"
+    )
 
 
 @mcp.tool()
@@ -224,20 +226,12 @@ async def set_wave_analog(
     session_id: str = "default",
     ctx: Context = None,
 ) -> str:
-    """把信号设为模拟(Analog)波形显示(纯 Tcl 配方,实测 Vivado 2019.1 可渲染)。
+    """把信号显示成模拟(Analog)波形。
 
-    本地价值(§1.3 条件2 本地知识库,三个实测静默坑):
-    1. WaveformStyle 必须传 STYLE_ANALOG(带 STYLE_ 前缀);裸传 ANALOG 时 Vivado 收下
-       不报错但渲染器不认,只显示数字格。推翻早期"Analog 无 Tcl 接口只能 GUI 右键"的误判。
-    2. get_waves 只匹配显示名(y0[15:0])/glob,直接传全路径 /tb/y0 返回空;工具自动按
-       DESIGN_OBJECT(全路径)/FULL_NAME/显示名解析,不命中才报 add_wave。
-    3. set_wave_prop 对空对象 rc=0 静默接受(信号没 add 会伪装成功),工具先判空再 set。
-    wave 属性无 get 接口(get_wave_prop 不存在),无法 Tcl 读回校验,渲染请人眼确认。
-
-    ⚠ 顺序硬约束:必须在 set_wave_zoom 之后调——zoom 重载(close+open wcfg)会冲掉
-    先设的 analog prop。
-    ⚠ AnalogMin/Max 必须成对显式传(贴数据范围:太宽压平、太窄削顶)。从仿真数据
-    自动算幅需 live 采样、数据源未定，本版本不做 auto。
+    - 信号要先用 add_wave 加进波形窗口,可以写短名或全路径(如 /tb/y0)。
+    - 在 set_wave_zoom 之后调用,否则设置会被它冲掉。
+    - min 和 max 必须都给,并贴近数据的实际范围:太宽波形会被压平,太窄会被削顶。
+    - Vivado 没有读回波形属性的命令,设置后请在波形窗口里确认显示效果。
 
     Args:
         signals: 信号列表(短名或全路径，须已 add_wave 进波形)。
@@ -263,6 +257,9 @@ async def set_wave_analog(
             "[ERROR] 需成对显式传 min= 与 max=(贴数据范围:太宽压平、太窄削顶)。"
             "从仿真数据自动算幅需 live 采样、数据源未定，本版本不做 auto。"
         )
+
+    if not float("-inf") < amplitude[0] < amplitude[1] < float("inf"):
+        return f"[ERROR] min 须小于 max(收到 min={min}, max={max})。"
 
     session = _require_session(ctx, session_id)
     if not session:

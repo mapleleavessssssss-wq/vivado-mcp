@@ -83,6 +83,21 @@ async def _bitstream(session, timeout_minutes=1):
         )
 
 
+class TestFailedRun:
+    @pytest.mark.parametrize("status", ["place_design ERROR", "synth_design ERROR"])
+    async def test_failure_is_the_first_line(self, status):
+        """日志里没有 ERROR 行时,以前只看得到"errors=0",像是成功了。"""
+        result = await _implement(ScriptedSession([f"VMCP_POLL|{status}|34%|00:01:00"]))
+        first = result.splitlines()[0]
+        assert first.startswith(f"[ERROR] 实现失败，停在 {status}")
+        assert "get_critical_warnings(run_name='impl_1')" in first
+
+    async def test_success_has_no_error_line(self):
+        result = await _implement(
+            ScriptedSession(["VMCP_POLL|route_design Complete!|100%|00:12:00"]))
+        assert "[ERROR]" not in result
+
+
 class TestPollFailures:
     """单次状态查询失败时,等待该继续还是该结束。"""
 
@@ -206,3 +221,80 @@ class TestGiveUpMessages:
             )
         assert "impl_2" in result
         assert "impl_1" not in result
+
+
+class TestTerminalStates:
+    """哪些状态算结束。取值核对自 Vivado 2019.1 的 librdi_runs.dll。"""
+
+    async def test_failed_timing_is_highlighted(self):
+        session = ScriptedSession(
+            [_RUNNING, "VMCP_POLL|route_design Complete, Failed Timing!|100%|00:12:00"]
+        )
+        result = await _implement(session)
+        assert result.startswith("!! 实现已跑完,但时序不满足 !!")
+        assert "实现结果" in result
+        assert session.poll_count == 2
+
+    @pytest.mark.parametrize("run", [_implement, _bitstream])
+    async def test_canceled_run_ends_waiting(self, run):
+        """在 Vivado 里取消 run 后,以前会一直等到超时。"""
+        session = ScriptedSession([_RUNNING, "VMCP_POLL|route_design Canceled|66%|"])
+        result = await run(session)
+        assert "没有完成: run 被取消了" in result
+        assert session.poll_count == 2
+
+    async def test_status_between_two_steps_is_not_the_end(self):
+        """两步之间会短暂显示上一步 Complete,进度还没到 100%。"""
+        session = ScriptedSession([
+            "VMCP_POLL|place_design Complete!|50%|",
+            _RUNNING,
+            "VMCP_POLL|route_design Complete!|100%|00:12:00",
+        ])
+        result = await _implement(session)
+        assert "状态: route_design Complete!" in result
+        assert session.poll_count == 3
+
+    async def test_run_that_really_stops_early_is_reported(self):
+        """用户把 run 设成只跑到布局:状态不再变化就结束等待。"""
+        session = ScriptedSession(["VMCP_POLL|place_design Complete!|50%|00:05:00"])
+        result = await _implement(session)
+        assert "状态: place_design Complete!" in result
+        assert session.poll_count == flow_tools._STABLE_COMPLETE_POLLS
+
+    async def test_stale_route_status_is_not_a_bitstream(self):
+        """启动后第一次查询还是布线完成的旧状态,不能说比特流已经生成。"""
+        session = ScriptedSession([
+            "VMCP_POLL|route_design Complete!|100%|00:12:00",
+            "VMCP_POLL|Running write_bitstream...|100%|00:12:30",
+            "VMCP_POLL|write_bitstream Complete!|100%|00:13:00",
+        ])
+        result = await _bitstream(session)
+        assert "状态: write_bitstream Complete!" in result
+        assert session.poll_count == 3
+
+    async def test_bitstream_step_never_ran(self):
+        session = ScriptedSession(["VMCP_POLL|route_design Complete!|100%|00:12:00"])
+        result = await _bitstream(session)
+        assert result.startswith("[ERROR] 比特流生成没有完成: run 停在 route_design")
+
+    async def test_run_that_never_starts_is_reported(self):
+        session = ScriptedSession(["VMCP_POLL|Queued...|0%|", "VMCP_POLL|Not started|0%|"])
+        result = await _implement(session)
+        assert "run 一直没有启动" in result
+        assert "IP 综合失败" in result
+        assert session.poll_count == 1 + flow_tools._MAX_NOT_STARTED_POLLS
+
+
+class TestArgumentChecks:
+    """参数不对时不能先 reset_run,否则旧结果就没了。"""
+
+    @pytest.mark.parametrize("tool", ["run_synthesis", "run_implementation", "generate_bitstream"])
+    @pytest.mark.parametrize("kwargs", [{"jobs": 0}, {"jobs": -2}, {"timeout_minutes": 0}])
+    async def test_bad_numbers_never_reach_vivado(self, tool, kwargs):
+        session = MagicMock()
+        session.execute = AsyncMock()
+        with patch.object(flow_tools, "_require_session", return_value=session):
+            result = await getattr(flow_tools, tool)(ctx=_ctx(), **kwargs)
+        assert result.startswith("[ERROR]")
+        assert "原有结果不变" in result
+        session.execute.assert_not_awaited()

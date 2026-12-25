@@ -138,3 +138,31 @@ class TestGetVivadoVersion:
 
     def test_unknown_format(self):
         assert get_vivado_version("/usr/local/bin/vivado") == "unknown"
+
+
+class TestVivadoPathVariable:
+    """VIVADO_PATH 写成目录或带引号很常见,以前会被悄悄忽略,然后用了别的版本。"""
+
+    @pytest.fixture
+    def exe(self, tmp_path):
+        name = "vivado.bat" if sys.platform == "win32" else "vivado"
+        path = tmp_path / "Vivado" / "2019.1" / "bin" / name
+        path.parent.mkdir(parents=True)
+        path.write_text("", encoding="utf-8")
+        return path
+
+    @pytest.mark.parametrize("form", [
+        lambda p: str(p), lambda p: str(p.parent), lambda p: str(p.parent.parent),
+        lambda p: f'"{p}"', lambda p: f" {p} ",
+    ])
+    def test_accepted_forms(self, exe, form):
+        with patch.dict(os.environ, {"VIVADO_PATH": form(exe)}):
+            assert find_vivado() == normalize_path(str(exe))
+
+    def test_wrong_path_is_reported(self, tmp_path, caplog):
+        with (
+            patch.dict(os.environ, {"VIVADO_PATH": str(tmp_path / "missing")}),
+            patch("vivado_mcp.config.shutil.which", return_value="/other/vivado"),
+        ):
+            assert find_vivado() == "/other/vivado"
+        assert "VIVADO_PATH" in caplog.text and "missing" in caplog.text

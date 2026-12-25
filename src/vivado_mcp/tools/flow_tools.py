@@ -11,21 +11,31 @@ GUI 模式下 Vivado 界面保持响应。
 
 import asyncio
 import logging
+import os
 import re
+import socket
 import time
 
 from mcp.server.mcpserver import Context
 
+from vivado_mcp.analysis import run_status
 from vivado_mcp.analysis.bit_header_parser import parse_bit
+from vivado_mcp.analysis.ltx_parser import parse_ltx
+from vivado_mcp.analysis.timing_evidence import stale_note
 from vivado_mcp.analysis.warning_parser import parse_diag_counts, parse_pre_bitstream
 from vivado_mcp.server import _no_session, _require_session, _safe_execute, mcp
 from vivado_mcp.tcl_scripts import (
+    CHECK_HW_ILAS,
     CHECK_PRE_BITSTREAM,
+    CLEAR_HW_PROBES,
     COUNT_WARNINGS,
     LAUNCH_RUN_IF_IDLE,
+    OPEN_HW_MANAGER,
+    OPEN_HW_TARGET,
     POLL_RUN_STATUS,
     QUERY_FILESET_OVERRIDES,
     SELECT_HW_DEVICE,
+    query_run_stale,
 )
 from vivado_mcp.vivado.base_session import SessionBusyError
 from vivado_mcp.vivado.tcl_utils import to_tcl_path, validate_identifier
@@ -37,6 +47,12 @@ _POLL_INTERVAL_SEC = 2.0
 
 # 状态查询连续报 Tcl 错(工程被关、run 被删)达到这个次数就停止等待
 _MAX_POLL_TCL_ERRORS = 3
+
+# 两步之间会短暂显示上一步 Complete。进度不到 100% 时,连续看到这么多次才算真的停了
+_STABLE_COMPLETE_POLLS = 5
+
+# 启动后一直是 Not started,说明 run 没跑起来(常见原因是它依赖的 IP 综合失败)
+_MAX_NOT_STARTED_POLLS = 15
 
 # --------------------------------------------------------------------------- #
 #  内部辅助：综合 / 实现 / bitstream 共享的轮询逻辑(单一来源,勿复制)
@@ -65,8 +81,9 @@ async def _poll_run_until_done(
     run_name: str,
     timeout_sec: float,
     ctx: Context,
+    final_step: str = "",
 ) -> tuple[str, str, str, str]:
-    """每 2s 轮询 run STATUS/PROGRESS 直到终态(Complete/ERROR)或超时。
+    """每 2s 轮询 run STATUS/PROGRESS 直到终态(完成/失败/取消/没启动)或超时。
 
     Tcl 片段在 tcl_scripts.POLL_RUN_STATUS(单一定义);本 helper 是
     _launch_and_wait 和 generate_bitstream 的共用轮询循环。
@@ -75,9 +92,14 @@ async def _poll_run_until_done(
     打开大设计就能让查询超时,之后的查询又会因"上一条命令仍在执行"被会话拒绝。
     这两种情况都继续等,直到总超时。会话断开等其他异常立即上抛。
 
+    Args:
+        final_step: 要等到哪一步完成(如 ``write_bitstream``)。启动后第一次查询可能还是
+            上一步的 ``route_design Complete!``,不能当成这一步已经完成。
+
     Returns:
         ``(outcome, final_status, final_progress, final_elapsed)``,
-        outcome ∈ {"done", "timeout"}。outcome=="done" 时已上报 100% 进度。
+        outcome ∈ {"done", "stopped", "timeout"}。"done" 表示跑完或报错,已上报 100% 进度;
+        "stopped" 表示被取消、没启动,或停在 final_step 之前。
         超时前最后一次查询没得到应答时,final_status 会注明状态不是最新的。
 
     Raises:
@@ -91,6 +113,9 @@ async def _poll_run_until_done(
     last_progress_int = 0
     tcl_errors = 0
     no_reply = ""
+    outcome = "done"
+    last_seen = ""
+    same_seen = 0
 
     await ctx.report_progress(progress=0, total=100)
 
@@ -138,10 +163,24 @@ async def _poll_run_until_done(
             await ctx.report_progress(progress=progress_int, total=100)
             last_progress_int = progress_int
 
-        # 终态判断：Complete! 表示成功；ERROR 表示失败；其余继续轮询
-        if "Complete" in final_status:
+        same_seen = same_seen + 1 if final_status == last_seen else 1
+        last_seen = final_status
+
+        if run_status.is_error(final_status):
             break
-        if "ERROR" in final_status.upper():
+        if run_status.is_canceled(final_status):
+            outcome = "stopped"
+            break
+        if run_status.is_complete(final_status):
+            reached = not final_step or run_status.completed_step(final_status) == final_step
+            if reached and progress_int >= 100:
+                break
+            if same_seen >= _STABLE_COMPLETE_POLLS:
+                outcome = "done" if reached else "stopped"
+                break
+        elif (final_status.strip().lower() == "not started"
+              and same_seen >= _MAX_NOT_STARTED_POLLS):
+            outcome = "stopped"
             break
 
         await asyncio.sleep(_POLL_INTERVAL_SEC)
@@ -150,8 +189,26 @@ async def _poll_run_until_done(
             final_status += f"(不是最新状态,最近一次查询无应答: {no_reply})"
         return ("timeout", final_status, final_progress, final_elapsed)
 
-    await ctx.report_progress(progress=100, total=100)
-    return ("done", final_status, final_progress, final_elapsed)
+    if outcome == "done":
+        await ctx.report_progress(progress=100, total=100)
+    return (outcome, final_status, final_progress, final_elapsed)
+
+
+def _stopped_text(run_name: str, label: str, status: str, progress: str) -> str:
+    """run 停了但没有完成时的说明。"""
+    if run_status.is_canceled(status):
+        reason = "run 被取消了"
+        advice = "如需继续,请重新启动。"
+    elif run_status.is_complete(status):
+        reason = f"run 停在 {run_status.completed_step(status)},没有继续往下跑"
+        advice = f"请运行 get_critical_warnings(run_name='{run_name}') 查看原因。"
+    else:
+        reason = "run 一直没有启动"
+        advice = (
+            "常见原因是它依赖的 IP 综合失败,可以查看全部 run 的状态:\n"
+            "run_tcl('foreach r [get_runs] { puts \"$r: [get_property STATUS $r]\" }')"
+        )
+    return f"[ERROR] {label}没有完成: {reason}。\n状态: {status}\n进度: {progress}\n{advice}"
 
 
 async def _query_fileset_overrides(session) -> list[str]:
@@ -191,6 +248,18 @@ async def _query_fileset_overrides(session) -> list[str]:
         f"applied_generic: {applied_generic}",
         f"applied_verilog_define: {applied_vdefine}",
     ]
+
+
+def _check_run_args(jobs: int, timeout_minutes: int) -> str:
+    """启动前检查数值。先 reset_run 再启动失败的话,旧结果就没了。"""
+    if jobs < 1:
+        return f"[ERROR] jobs 至少为 1,当前是 {jobs}。run 没有启动,原有结果不变。"
+    if timeout_minutes <= 0:
+        return (
+            f"[ERROR] timeout_minutes 必须大于 0,当前是 {timeout_minutes}。"
+            "run 没有启动,原有结果不变。"
+        )
+    return ""
 
 
 # --------------------------------------------------------------------------- #
@@ -283,13 +352,16 @@ async def _launch_and_wait(
             f"{_progress_hint(session, run_name)}"
         )
 
+    if outcome == "stopped":
+        return _stopped_text(run_name, label, final_status, final_progress)
+
     # ------------------- 3. B4 修复：自动 open_run -------------------
     # 综合/实现完成后自动打开设计，让紧随其后的 report_* / report_io 能工作。
     # catch 保护：run 可能已经打开（无害），或有其他运行时错误
     # 注意:catch 吞异常后外层 return_code=0,所以不能只看 is_error。
     # 必须把 $__open_err 的内容 puts 出来,Python 侧检测 VMCP_OPEN_ERR: 前缀。
     open_note = ""
-    if "Complete" in final_status and "ERROR" not in final_status.upper():
+    if run_status.is_complete(final_status):
         try:
             open_result = await session.execute(
                 f"if {{[catch {{ open_run {run_name} }} __open_err]}} "
@@ -322,6 +394,14 @@ async def _launch_and_wait(
     result_parts.extend(override_lines)
     if open_note:
         result_parts.append(open_note)
+    failed = run_status.failures(final_status)
+    if failed:
+        result_parts.insert(
+            0,
+            f"!! {label}已跑完,但{'、'.join(failed)} !! "
+            "请用 get_timing_report 查看时序,"
+            "用 run_tcl('report_route_status -return_string') 查看布线。",
+        )
 
     try:
         diag_result = await session.execute(
@@ -346,12 +426,14 @@ async def _launch_and_wait(
                     result_parts.insert(
                         0,
                         f"!! 发现 {cw} 条 CRITICAL WARNING !! "
-                        "建议立即运行 get_critical_warnings 查看分类详情和修复建议。",
+                        f"建议立即运行 get_critical_warnings(run_name='{run_name}') "
+                        "查看分类详情和修复建议。",
                     )
                 if errors > 0:
                     result_parts.insert(
                         0,
-                        f"!! 发现 {errors} 条 ERROR !! 请检查 runme.log 详情。",
+                        f"!! 发现 {errors} 条 ERROR !! "
+                        f"请运行 get_critical_warnings(run_name='{run_name}') 查看详情。",
                     )
                 result_parts.append(
                     f"\n诊断概览: errors={errors},"
@@ -360,6 +442,14 @@ async def _launch_and_wait(
     except Exception as e:
         # 诊断失败不阻塞主流程，但要告诉用户原因（1.4 错误处理铁律）
         result_parts.append(f"\n（诊断统计失败: {e}）")
+
+    # 失败放在最前面。日志里没有 ERROR 行时,只看"诊断概览: errors=0"会以为成功了
+    if run_status.is_error(final_status):
+        result_parts.insert(
+            0,
+            f"[ERROR] {label}失败，停在 {final_status}。"
+            f"请运行 get_critical_warnings(run_name='{run_name}') 查看原因。",
+        )
 
     return "\n".join(result_parts)
 
@@ -394,6 +484,8 @@ async def run_synthesis(
         run_name = validate_identifier(run_name, "run_name")
     except ValueError as e:
         return f"[ERROR] {e}"
+    if bad := _check_run_args(jobs, timeout_minutes):
+        return bad
 
     session = _require_session(ctx, session_id)
     if not session:
@@ -430,6 +522,8 @@ async def run_implementation(
         run_name = validate_identifier(run_name, "run_name")
     except ValueError as e:
         return f"[ERROR] {e}"
+    if bad := _check_run_args(jobs, timeout_minutes):
+        return bad
 
     session = _require_session(ctx, session_id)
     if not session:
@@ -437,6 +531,31 @@ async def run_implementation(
 
     return await _launch_and_wait(
         session, run_name, jobs, timeout_minutes, "实现", ctx, wait=wait
+    )
+
+
+def _not_implemented_text(impl_run: str, status: str) -> str:
+    """能明确读到状态、且实现没有完成时的说明;其他情况返回空字符串。"""
+    if status.strip().upper() in ("", "UNKNOWN") or run_status.is_routed(status):
+        return ""
+    # 上次只有生成比特流这一步失败,布线结果还在,可以直接重试
+    if status.lower().startswith("write_bitstream") and not run_status.is_running(status):
+        return ""
+    default = impl_run == "impl_1"
+    if run_status.is_running(status):
+        advice = (
+            f"{impl_run} 正在运行,用 get_run_progress(run_name='{impl_run}') 查看进度,结束后再试。"
+        )
+    elif run_status.is_error(status):
+        advice = (
+            f"{impl_run} 上次失败,请先运行 "
+            f"get_critical_warnings({'' if default else f'run_name={impl_run!r}'}) 查看原因。"
+        )
+    else:
+        advice = f"请先运行 run_implementation({'' if default else f'run_name={impl_run!r}'})。"
+    return (
+        f"[ERROR] 实现还没有完成，无法检查严重警告。{advice}\n"
+        f"实现状态: {status}"
     )
 
 
@@ -451,8 +570,9 @@ async def generate_bitstream(
 ) -> str:
     """生成比特流文件。在实现完成后执行。
 
-    默认启用前置安全检查：检测 CRITICAL WARNING 后阻止生成，
-    需确认无风险后使用 force=True 跳过检查。
+    默认启用前置安全检查：实现没有完成，或发现 CRITICAL WARNING 时停止，
+    需确认无风险后使用 force=True 跳过检查。时序不满足或结果已过期时照常生成，
+    但会在结果开头说明。返回 .bit 文件的完整路径。
 
     Args:
         impl_run: 实现 run 名称，默认 "impl_1"。
@@ -465,24 +585,29 @@ async def generate_bitstream(
         impl_run = validate_identifier(impl_run, "impl_run")
     except ValueError as e:
         return f"[ERROR] {e}"
+    if bad := _check_run_args(jobs, timeout_minutes):
+        return bad
 
     session = _require_session(ctx, session_id)
     if not session:
         return _no_session(ctx, session_id)
 
-    # 前置安全检查：force=False 时检测 CRITICAL WARNING。
+    # 前置安全检查：force=False 时确认实现已完成,再检测 CRITICAL WARNING。
     # 检查本身失败时不拦截,但必须降级为显式 [DEGRADED](追加进最终返回),
     # 不允许静默放行 —— 否则"未布线/日志不可读"这类信号会被吞掉。
     precheck_warn = ""
+    status = ""
     if not force:
         try:
             pre_result = await session.execute(
                 CHECK_PRE_BITSTREAM.format(impl_run=impl_run), timeout=30.0
             )
             status, cw_count, samples = parse_pre_bitstream(pre_result.output)
+            if not pre_result.is_error and (blocked := _not_implemented_text(impl_run, status)):
+                return blocked
 
             if pre_result.is_error or cw_count < 0:
-                # Tcl 报错(run 不存在/无项目)或输出无 VMCP_PRE_BIT 标记(-1 哨兵)
+                # Tcl 报错(run 不存在/无工程)或输出无 VMCP_PRE_BIT 标记(-1 哨兵)
                 reason = (
                     f"rc={pre_result.return_code}, 输出: {pre_result.output[:200]}"
                     if pre_result.is_error
@@ -490,8 +615,8 @@ async def generate_bitstream(
                 )
                 logger.warning("bitstream 前置安全检查未能执行: %s", reason)
                 precheck_warn = (
-                    f"[DEGRADED] 前置 CW 安全检查未能执行: {reason}。"
-                    "本次生成未经 CRITICAL WARNING 门禁。"
+                    f"[DEGRADED] 严重警告检查未能执行: {reason}。"
+                    "这次没有检查严重警告，烧板前请运行 check_bitstream_readiness。"
                 )
             elif cw_count > 0:
                 lines = [
@@ -504,7 +629,7 @@ async def generate_bitstream(
                     lines.append(f"  - {s}")
                 lines.append("")
                 lines.append(
-                    "建议: 先运行 get_critical_warnings 查看详情并修复。"
+                    f"建议: 先运行 get_critical_warnings(run_name='{impl_run}') 查看详情并修复。"
                 )
                 lines.append(
                     "如确认可忽略，请使用 force=True 跳过安全检查。"
@@ -518,8 +643,8 @@ async def generate_bitstream(
                 type(e).__name__, e,
             )
             precheck_warn = (
-                f"[DEGRADED] 前置 CW 安全检查失败: {type(e).__name__}: {e}。"
-                "本次生成未经 CRITICAL WARNING 门禁。"
+                f"[DEGRADED] 严重警告检查失败: {type(e).__name__}: {e}。"
+                "这次没有检查严重警告，烧板前请运行 check_bitstream_readiness。"
             )
 
     # D5 架构同步到 bitstream:不再用 Tcl wait_on_run(阻塞 Vivado event loop,
@@ -543,7 +668,9 @@ async def generate_bitstream(
     # 轮询(与 _launch_and_wait 共用 _poll_run_until_done,单一来源)
     try:
         outcome, final_status, final_progress, final_elapsed = (
-            await _poll_run_until_done(session, impl_run, timeout_sec, ctx)
+            await _poll_run_until_done(
+                session, impl_run, timeout_sec, ctx, final_step="write_bitstream"
+            )
         )
     except Exception as e:
         return f"[ERROR] 轮询比特流状态失败: {e}\n{_progress_hint(session, impl_run)}"
@@ -554,20 +681,29 @@ async def generate_bitstream(
             f"{_progress_hint(session, impl_run)}"
         )
 
-    if "ERROR" in final_status.upper():
+    if outcome == "stopped":
+        return _stopped_text(impl_run, "比特流生成", final_status, final_progress)
+
+    if run_status.is_error(final_status):
         return (
             f"[ERROR] 生成比特流失败。\n状态: {final_status}\n"
             f"进度: {final_progress}\n耗时: {final_elapsed}\n"
             f"建议:运行 get_critical_warnings {impl_run} 查看详情。"
         )
 
-    # 查比特流输出目录
+    # 查比特流输出目录和文件,顺带看结果是否已过期
+    bit_files: list[str] = []
+    stale = ""
     try:
         bit_result = await session.execute(
             f'set d [get_property DIRECTORY [get_runs {impl_run}]]\n'
-            f'puts "VMCP_BITDIR:$d"',
+            'puts "VMCP_BITDIR:$d"\n'
+            'foreach __f [lsort [glob -nocomplain -directory $d *.bit]] '
+            '{ puts "VMCP_BITFILE:$__f" }\n' + query_run_stale(impl_run),
             timeout=10.0,
         )
+        bit_files = re.findall(r"^VMCP_BITFILE:(.+?)\s*$", bit_result.output, re.M)
+        stale = stale_note(bit_result.output)
         bit_dir = next(
             (ln[len("VMCP_BITDIR:"):].strip()
              for ln in bit_result.output.splitlines()
@@ -577,17 +713,122 @@ async def generate_bitstream(
     except Exception as e:
         bit_dir = f"(查询失败: {e})"
 
+    if len(bit_files) == 1:
+        located = (
+            f"比特流文件: {bit_files[0]}\n"
+            f"下载到 FPGA: program_device(bitstream_path={bit_files[0]!r})"
+        )
+    elif bit_files:
+        located = "比特流文件(有多个,下载前确认用哪一个):\n" + "\n".join(
+            f"  {path}" for path in bit_files
+        )
+    else:
+        located = f"比特流目录: {bit_dir}\n[WARN] 目录里没有找到 .bit 文件"
+    failed = run_status.failures(final_status) or run_status.failures(status)
+    headline = ""
+    if "时序不满足" in failed:
+        headline = "比特流已生成，但时序不满足，上板可能不稳定\n"
+    elif failed:
+        headline = f"比特流已生成，但{'、'.join(failed)}\n"
+    if stale:
+        headline += f"[WARN] 比特流来自旧结果。{stale}\n"
+
     result_text = (
-        f"--- 比特流生成结果 ---\n"
+        f"{headline}--- 比特流生成结果 ---\n"
         f"状态: {final_status}\n"
         f"进度: {final_progress}\n"
         f"耗时: {final_elapsed}\n"
-        f"比特流目录: {bit_dir}"
+        f"{located}"
     )
     if precheck_warn:
         # 安全门检查失败时的显式降级标记:不拦截,但必须让 AI/用户看见
         result_text += f"\n{precheck_warn}"
     return result_text
+
+
+def _probes_age(probes_path: str, bitstream_path: str) -> str:
+    """自动找到的 .ltx 比比特流早很多时的提醒。
+
+    同一次实现里 .ltx 可能先写出,大设计会差几个小时,所以超过 12 小时才提醒。
+    """
+    hours = (os.path.getmtime(bitstream_path) - os.path.getmtime(probes_path)) / 3600
+    if hours <= 12:
+        return ""
+    return f"。注意: 它比比特流早 {hours:.0f} 小时,可能不是同一次生成的,波形会对错信号"
+
+
+def _find_probes(bitstream_path: str, probes_file: str) -> tuple[str, str]:
+    """确定要一起加载的 .ltx。返回 (绝对路径, 说明);没有可用的文件时路径为空。
+
+    只自动用两种:和比特流同名的,或目录里唯一的一个。其他情况不猜,配错的探针文件
+    会让波形对错信号。
+
+    Raises:
+        ValueError: 用户指定的文件不能用。
+    """
+    if probes_file:
+        path = os.path.abspath(probes_file)
+        if not path.lower().endswith(".ltx"):
+            raise ValueError(f"探针文件扩展名不是 .ltx: {path}")
+        if not os.path.isfile(path):
+            raise ValueError(f"探针文件不存在: {path}")
+        return path, "由 probes_file 指定"
+    folder, bit_name = os.path.split(bitstream_path)
+    try:
+        names = [n for n in sorted(os.listdir(folder)) if n.lower().endswith(".ltx")]
+    except OSError as e:
+        logger.warning("列不出比特流所在目录,不自动查找探针文件: %s", e)
+        return "", ""
+    stem = os.path.splitext(bit_name)[0]
+    for name in names:
+        if os.path.splitext(name)[0] == stem:
+            path = os.path.join(folder, name)
+            return path, "与比特流同名,自动找到" + _probes_age(path, bitstream_path)
+    if len(names) == 1:
+        path = os.path.join(folder, names[0])
+        return path, "比特流目录里唯一的 .ltx,自动找到" + _probes_age(path, bitstream_path)
+    if names:
+        return "", f"比特流目录里有 {len(names)} 个 .ltx,都和比特流不同名,没有加载。" \
+                   "需要用 ILA 时请用 probes_file 指定一个"
+    return "", ""
+
+
+def _count_ilas(probes_file: str) -> int:
+    """探针文件里的 ILA 个数。读不出来(如旧版 XML 格式)时按至少 1 个算。"""
+    try:
+        return len(parse_ltx(probes_file).ila_cores)
+    except (OSError, ValueError) as e:
+        logger.warning("读不出探针文件里的 ILA 个数: %s", e)
+        return 1
+
+
+def _is_local_host(host: str) -> bool:
+    host = host.lower()
+    return host in ("localhost", socket.gethostname().lower()) or host.startswith("127.")
+
+
+async def _remote_hw_server_error(url: str) -> str:
+    """远程 hw_server 连不上时返回说明,否则返回空串。
+
+    本机地址不探测:Vivado 会尝试自己启动本机的 hw_server。
+    认不出"主机:端口"的写法也不探测,交给 Vivado 处理。
+    """
+    match = re.fullmatch(r"([^:]+):(\d{1,5})", url)
+    if not match or int(match[2]) > 65535:
+        return ""
+    host, port = match[1], int(match[2])
+    if _is_local_host(host):
+        return ""
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), timeout=5.0)
+    except (OSError, asyncio.TimeoutError) as e:
+        return (
+            f"[ERROR] 连不上远程 hw_server {url}: {e or '5 秒内没有响应'}\n"
+            "请检查: 1. 地址和端口正确；2. 那台电脑已开机，并且 hw_server 正在运行；"
+            "3. 防火墙放行了这个端口。没有下载比特流。"
+        )
+    writer.close()
+    return ""
 
 
 @mcp.tool()
@@ -597,13 +838,19 @@ async def program_device(
     hw_server_url: str = "localhost:3121",
     session_id: str = "default",
     ctx: Context = None,
+    probes_file: str = "",
 ) -> str:
-    """编程 FPGA 设备。封装 open_hw_manager → connect → program 多步操作。
+    """编程 FPGA 设备。封装打开 Hardware Manager → 连接 → 下载多步操作。
 
     只烧 .bit 进 FPGA(掉电即丢)。要掉电自启动须烧 SPI flash,见下面配方。
     JTAG 链上有多个器件时,选型号与比特流一致的 FPGA,跳过 Zynq 的 arm_dap。
+    已经在 Hardware Manager 里连好的服务器和打开的下载器会直接沿用,不会断开。
 
-    **烧 flash 配方(2019.1,run_tcl 逐步执行)**:
+    设计里有 ILA 时会一起加载 .ltx 探针文件,并列出检测到的 ILA。
+
+    **烧 flash 配方(run_tcl 逐步执行；步骤 5 不能省)**:
+    先连好板子:用本工具下载一次比特流即可。手动连接时先 ``open_hw_manager``,
+    2019.1 及更早的版本用 ``open_hw``(对应的关闭命令是 close_hw_manager / close_hw)。
     1. 查 flash 型号: ``get_cfgmem_parts -of [get_hw_devices xc*]``
        (或按板上 flash 用 -filter 选,如 mt25ql128-spi-x1_x2_x4)
     2. 生成 .mcs: ``write_cfgmem -format mcs -size 16 -interface SPIx4
@@ -611,20 +858,26 @@ async def program_device(
     3. 建 cfgmem 对象: ``create_hw_cfgmem -hw_device [current_hw_device]
        [lindex [get_cfgmem_parts <part>] 0]``
     4. 设属性四件套: ``set_property PROGRAM.FILES {out.mcs} [current_hw_cfgmem]``
-       + PROGRAM.ERASE 1 / PROGRAM.CFG_PROGRAM 1 / PROGRAM.VERIFY 1
-    5. 烧写: ``program_hw_cfgmem``
-    6. 烧后 ``boot_hw_device [current_hw_device]`` 或断电重启从 flash 加载。
+       + PROGRAM.ERASE 1 / PROGRAM.CFG_PROGRAM 1 / PROGRAM.VERIFY 1，
+       以及 PROGRAM.ADDRESS_RANGE {use_file}
+    5. 先让 FPGA 能访问 flash(会冲掉 FPGA 里正在运行的设计):
+       ``create_hw_bitstream -hw_device [current_hw_device]
+       [get_property PROGRAM.HW_CFGMEM_BITFILE [current_hw_device]]``,
+       再 ``program_hw_devices [current_hw_device]``
+    6. 烧写: ``program_hw_cfgmem [current_hw_cfgmem]``
+    7. 烧后 ``boot_hw_device [current_hw_device]`` 或断电重启从 flash 加载。
     (Zynq 用 .bin: ``write_cfgmem -format bin -interface SMAPx32 ...``)
 
     Args:
         bitstream_path: 比特流文件路径（.bit 文件）。
-        target: 下载器(hw_target)过滤器，默认 "*"（第一个可用的）。
+        target: 下载器(hw_target)过滤器，默认 "*"（优先用已打开的，否则用第一个）。
         hw_server_url: 硬件服务器地址，默认 "localhost:3121"。
         session_id: 目标会话 ID。
+        probes_file: ILA 探针文件（.ltx）。留空时自动用比特流目录里同名的，
+            或唯一的一个；都没有就只下载比特流。
     """
     # 路径预检:避免半路 program_hw_devices 才报 "file not found",
     # 此时 hw_server / hw_target 已连上,留下脏状态。
-    import os
     # Vivado 的工作目录和 MCP 进程不同。先转绝对路径,两边才是同一个文件。
     bitstream_path = os.path.abspath(bitstream_path)
     if not os.path.isfile(bitstream_path):
@@ -639,6 +892,11 @@ async def program_device(
             "program_device 只接受 .bit 文件(.bin/.mcs 用 write_cfgmem 烧 flash,"
             "配方见本工具 docstring)"
         )
+
+    try:
+        ltx_path, ltx_note = _find_probes(bitstream_path, probes_file)
+    except ValueError as e:
+        return f"[ERROR] {e}\n没有下载比特流。"
 
     # 轻量参数校验:两者都会裸拼进 Tcl,空串/含 Tcl 特殊字符直接报清晰错误,
     # 而不是半路炸出难懂的 Tcl 解析错(此时 hw_server 可能已连上,留脏状态)。
@@ -660,6 +918,10 @@ async def program_device(
     if not session:
         return _no_session(ctx, session_id)
 
+    server_error = await _remote_hw_server_error(hw_server_url)
+    if server_error:
+        return server_error
+
     bit_tcl = to_tcl_path(bitstream_path)
     try:
         header = await asyncio.to_thread(parse_bit, bitstream_path)
@@ -669,18 +931,39 @@ async def program_device(
         logger.warning("读不出比特流的器件型号,不按型号选器件: %s", e)
         bit_part = ""
 
+    set_probes, check_ilas = CLEAR_HW_PROBES, ""
+    if ltx_path:
+        # FULL_PROBES.FILE 旧版本没有。设置失败不影响下载,只提示
+        set_probes = (
+            f'set __ltx {to_tcl_path(ltx_path)}\n'
+            f'puts "探针文件: $__ltx ({ltx_note})"\n'
+            f'if {{[catch {{set_property PROBES.FILE $__ltx $dev}} __err]}} '
+            f'{{ puts "\\[WARN\\] 设置探针文件失败: $__err" }}\n'
+            f'catch {{set_property FULL_PROBES.FILE $__ltx $dev}}\n'
+        )
+        want = await asyncio.to_thread(_count_ilas, ltx_path)
+        check_ilas = "\n" + CHECK_HW_ILAS.format(want=want)
+
+    open_target = OPEN_HW_TARGET.format(
+        url=hw_server_url, target=target,
+        local=int(_is_local_host(hw_server_url.partition(":")[0])),
+    )
     tcl = (
-        f'open_hw_manager\n'
-        f'connect_hw_server -url {hw_server_url}\n'
-        f'open_hw_target [lindex [get_hw_targets {target}] 0]\n'
+        f'{OPEN_HW_MANAGER}'
+        f'{open_target}'
         f'set __bit_part "{bit_part}"\n'
         f'{SELECT_HW_DEVICE}'
         f'current_hw_device $dev\n'
+        f'{set_probes}'
         f'set_property PROGRAM.FILE {bit_tcl} $dev\n'
         f'program_hw_devices $dev\n'
         f'puts "编程完成: $dev"\n'
-        f'if {{[llength [get_hw_devices]] > 1}} '
-        f'{{ puts "JTAG 链上的全部器件: [get_hw_devices]" }}'
+        f'if {{[llength $__names] > 1}} '
+        f'{{ puts "JTAG 链上的全部器件: $__names" }}'
+        f'{check_ilas}'
     )
 
-    return await _safe_execute(session, tcl, 60.0, "编程设备失败")
+    # 读调试核要多花一些时间
+    timeout = 90.0 if ltx_path else 60.0
+    result = await _safe_execute(session, tcl, timeout, "编程设备失败")
+    return f"{result}\n{ltx_note}" if ltx_note and not ltx_path else result

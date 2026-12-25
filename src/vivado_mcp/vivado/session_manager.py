@@ -12,6 +12,7 @@ import re
 from collections import defaultdict
 from typing import Literal
 
+from vivado_mcp.config import executable_from_setting
 from vivado_mcp.vivado.base_session import BaseSession
 from vivado_mcp.vivado.gui_session import (
     _PENDING_SPAWN_PORTS,
@@ -49,7 +50,7 @@ _TAIL_FIELDS = ("hs_err_text", "log_tail", "launcher_tail")
 
 def _validate_session_id(session_id: str) -> str:
     """验证 session_id 格式，拒绝非法字符。"""
-    if not _SESSION_ID_RE.match(session_id):
+    if not _SESSION_ID_RE.fullmatch(session_id):
         raise ValueError(
             f"session_id 格式非法: {session_id!r}。"
             f"仅允许字母、数字、下划线、连字符，长度 1~64。"
@@ -67,8 +68,8 @@ def _build_death_report(session_id: str, session: BaseSession) -> dict:
             **session.status_dict(),
             "state": "dead",
             "is_alive": False,
-            "exit_code": None,
-            "note": "Tcl 模式会话,进程已退出或管道已断开,没有详细诊断。",
+            "exit_code": getattr(session, "exit_code", None),
+            "note": "Tcl 模式会话,没有日志文件可看。",
         }
     except Exception as e:
         logger.warning("生成会话 '%s' 的退出诊断失败: %s", session_id, e)
@@ -222,6 +223,16 @@ class SessionManager:
             raise ValueError(
                 f"无效的 mode: {mode!r}。支持: {_VALID_MODES}"
             )
+        # tcl 模式不用端口;gui 的 0 表示自动分配,attach 必须知道连哪个
+        lowest = 1 if mode == "attach" else 0
+        if mode != "tcl" and not lowest <= port <= 65535:
+            raise ValueError(
+                f"port={port} 无效。" + (
+                    "attach 要写已打开的 Vivado 正在监听的端口，默认是 9999。"
+                    if mode == "attach"
+                    else "gui 模式可以写 0（自动分配空闲端口）或 1 到 65535。"
+                )
+            )
 
         # 放进独立任务:请求被取消后,请求里的每个 await 都会立刻失败,清理没法在那里做。
         task = asyncio.create_task(
@@ -269,7 +280,9 @@ class SessionManager:
                 stale_note = f"\n[DEGRADED] 清理已退出的旧会话失败: {e}"
             self._dead.pop(session_id, None)
 
-        path = vivado_path or self._default_vivado_path
+        path = self._default_vivado_path
+        if vivado_path:
+            path = executable_from_setting(vivado_path) or vivado_path
 
         session: BaseSession
         if mode == "tcl":
@@ -332,9 +345,26 @@ class SessionManager:
     async def stop_session(self, session_id: str) -> str:
         """关闭指定会话。会话正在启动时,等启动结束再关。
 
+        调用被取消时,关闭在后台继续做完;中途停下的话,会话既不能用也没关掉。
+
         Returns:
             操作结果描述。
         """
+        task = asyncio.create_task(self._stop_locked(session_id))
+        self._evicting.add(task)
+        task.add_done_callback(self._evicting.discard)
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.add_done_callback(self._log_background_stop)
+            raise
+
+    @staticmethod
+    def _log_background_stop(task: asyncio.Task) -> None:
+        if not task.cancelled() and task.exception() is not None:
+            logger.warning("取消后在后台关闭会话失败: %s", task.exception())
+
+    async def _stop_locked(self, session_id: str) -> str:
         async with self._locks[session_id]:
             return await self._stop(session_id)
 
@@ -372,28 +402,26 @@ class SessionManager:
         )
 
     async def close_all(self) -> None:
-        """关闭所有会话（lifespan cleanup）。"""
-        starting = list(self._starting)
-        for task in starting:
+        """服务端退出时关闭所有会话,全部同时进行。
+
+        客户端关掉 stdin 后通常只等约 2 秒就强制结束服务端,没来得及关的 Vivado 会一直
+        留在后台。所以不能一个等一个,有命令在跑的也不再等它自己退出(见 BaseSession.exiting)。
+        attach 的会话只断开连接。
+        """
+        for task in list(self._starting):
             self._cancel_start(task)
-        if starting:
-            await asyncio.wait(starting)
-
-        session_ids = list(self._sessions.keys())
-        for sid in session_ids:
-            session = self._sessions.pop(sid, None)
-            self._port_map.pop(sid, None)
-            if session:
-                try:
-                    await session.stop()
-                except Exception as e:
-                    logger.error("关闭会话 '%s' 失败: %s", sid, e)
-
-        for sid in list(self._dead):
-            session, _ = self._dead.pop(sid)
-            await self._stop_quietly(sid, session)
-        if self._evicting:
-            await asyncio.gather(*self._evicting, return_exceptions=True)
+        # 收尾途中可能又有会话登记进来(例如刚好启动完成),所以循环到全部清空
+        while self._sessions or self._dead or self._evicting:
+            for sid in list(self._sessions):
+                session = self._sessions.pop(sid)
+                self._port_map.pop(sid, None)
+                session.exiting = True
+                self._cleanup_task(sid, session)
+            for sid in list(self._dead):
+                session, _ = self._dead.pop(sid)
+                session.exiting = True
+                self._cleanup_task(sid, session)
+            await asyncio.wait(self._evicting)
 
         logger.info("所有 Vivado 会话已清理完毕。")
 
@@ -502,7 +530,7 @@ class SessionManager:
                 "owner": "external",
                 "note": (
                     "未由 MCP 启动的 Vivado(可能是手动启动并装过 init.tcl)。"
-                    "调 start_session(mode='gui') 会自动 attach 上去;"
+                    f"调 start_session(mode='attach', port={port}) 可以连上去;"
                     "stop_session 无权关闭 —— 请在 GUI 内手动 exit。"
                 ),
             })

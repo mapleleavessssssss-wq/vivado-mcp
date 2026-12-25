@@ -376,3 +376,24 @@ class TestUnverifiedPortsAreNotReportedCorrect:
         assert result.to_dict()["not_found_ports"] == [
             {"port": "a", "expected_pin": "A1", "source": "C:/proj/pins.xdc"}
         ]
+
+
+class TestSamePortConstrainedTwice:
+    """公共 XDC 里有一条、板级 XDC 里又覆盖一条时,以前总会报一处不匹配。"""
+
+    @staticmethod
+    def _verify(actual: str):
+        constraints = [XdcConstraint("common.xdc", 1, "A1", "led"),
+                       XdcConstraint("board.xdc", 5, "B2", "led")]
+        port = IoPort("led", actual, "IOB_X0Y1", "OUTPUT", "LVCMOS33", 14, True, "GPIO")
+        return verify_io_placement(constraints, IoReport(ports=[port], total_ports=1))
+
+    def test_overridden_constraint_is_not_a_mismatch(self):
+        v = self._verify("B2")
+        assert (v.total_constrained, v.matched, v.mismatched) == (1, 1, 0)
+
+    def test_real_mismatch_is_reported_once_against_the_last_one(self):
+        v = self._verify("C3")
+        assert (v.matched, v.mismatched) == (0, 1)
+        assert (v.mismatches[0].expected_pin, v.mismatches[0].expected_source) == (
+            "B2", "board.xdc")

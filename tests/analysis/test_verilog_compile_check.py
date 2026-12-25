@@ -228,6 +228,41 @@ def test_error_passthrough():
     assert "FAIL" in text
 
 
+def _check(tool, **result):
+    with patch("vivado_mcp.analysis.verilog_compile_check.shutil.which",
+               return_value=f"/fake/{tool}"), \
+         patch("vivado_mcp.analysis.verilog_compile_check._scoop_fallback", return_value=None), \
+         patch("vivado_mcp.analysis.verilog_compile_check.subprocess.run",
+               return_value=MagicMock(**result)) as run:
+        text = format_compile_report(compile_check(["foo.v"], tool=tool))
+    return text, run.call_args.args[0]
+
+
+def test_failure_with_only_warnings_parsed_is_fail():
+    """返回码非 0,但只认出了警告:以前显示 WARN。"""
+    text, _ = _check(
+        "iverilog", returncode=2, stdout="",
+        stderr="foo.v:3: warning: implicit definition of wire 'a'.\nNo top level modules.\n",
+    )
+    assert "FAIL" in text.splitlines()[0]
+    assert "No top level modules." in text
+
+
+def test_failure_output_includes_stdout():
+    text, _ = _check("iverilog", returncode=1, stdout="internal crash\n", stderr="")
+    assert "PASS" not in text and "WARN" not in text
+    assert "internal crash" in text
+
+
+def test_verilator_warnings_alone_do_not_fail():
+    text, cmd = _check(
+        "verilator", returncode=0, stdout="",
+        stderr="%Warning-WIDTH: foo.v:3:5: Operator ASSIGN expects 8 bits\n",
+    )
+    assert "-Wno-fatal" in cmd
+    assert "WARN" in text.splitlines()[0]
+
+
 def test_timeout_returns_negative_returncode():
     import subprocess
     with patch("vivado_mcp.analysis.verilog_compile_check.shutil.which",
@@ -365,3 +400,18 @@ def test_v_file_not_caught_by_vhdl_guard():
             rep = compile_check(["foo.v"], tool="iverilog")
     assert rep.skip_reason == ""
     assert rep.tool_used == "iverilog"
+
+
+def test_include_directories_follow_the_sources(tmp_path):
+    """`include 的文件通常和源文件放在一起,而 MCP 的当前目录和工程无关。"""
+    a, b = tmp_path / "rtl", tmp_path / "tb"
+    with (
+        patch("vivado_mcp.analysis.verilog_compile_check.shutil.which", return_value="iverilog"),
+        patch(
+            "vivado_mcp.analysis.verilog_compile_check.subprocess.run",
+            return_value=MagicMock(returncode=0, stdout="", stderr=""),
+        ) as run,
+    ):
+        compile_check([a / "top.v", a / "sub.v", b / "tb.v"])
+    cmd = run.call_args.args[0]
+    assert [c for c in cmd if c.startswith("-I")] == [f"-I{a}", f"-I{b}"]

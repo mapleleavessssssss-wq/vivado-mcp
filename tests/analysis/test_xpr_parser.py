@@ -336,3 +336,56 @@ def _xpr_with_sims(tmp_path, active: str | None, sims: list[tuple[str, str]]) ->
 def test_sim_top_follows_active_sim_set(tmp_path, active, sims, expected):
     cfg = parse_xpr(_xpr_with_sims(tmp_path, active, sims))
     assert cfg.sim_top == expected
+
+
+def test_disabled_files_are_marked(tmp_path):
+    """已禁用的文件不参与综合和实现,列出来要注明。"""
+    f = tmp_path / "p.xpr"
+    files = "".join(
+        f'<File Path="$PPRDIR/{name}"><FileInfo><Attr Name="{attr}" Val="1"/></FileInfo></File>'
+        for name, attr in (("a.xdc", "UserDisabled"), ("b.xdc", "AutoDisabled"),
+                           ("c.xdc", "UsedIn"))
+    )
+    f.write_text(
+        f'<Project><FileSets><FileSet Name="constrs_1" Type="Constrs">{files}</FileSet>'
+        "</FileSets></Project>",
+        encoding="utf-8",
+    )
+    cfg = parse_xpr(str(f))
+    assert [c.disabled for c in cfg.constrs] == [True, True, False]
+    text = format_xpr(cfg)
+    assert "a.xdc [已禁用]" in text and "c.xdc [已禁用]" not in text
+
+
+def _xpr_with_constraint_sets(tmp_path, sets, runs):
+    path = tmp_path / "p.xpr"
+    path.write_text(
+        '<Project Version="7" Minor="40" Path="p.xpr"><FileSets>'
+        + "".join(
+            f'<FileSet Name="{name}" Type="Constrs"><File Path="$PSRCDIR/{file}"/></FileSet>'
+            for name, file in sets
+        )
+        + "</FileSets><Runs>"
+        + "".join(f'<Run Id="{run}" ConstrsSet="{name}"/>' for run, name in runs)
+        + "</Runs></Project>",
+        encoding="utf-8",
+    )
+    return format_xpr(parse_xpr(str(path)))
+
+
+def test_constraint_sets_are_told_apart(tmp_path):
+    """两套约束以前混在一个列表里,像是同时生效。"""
+    text = _xpr_with_constraint_sets(
+        tmp_path, [("constrs_1", "a.xdc"), ("constrs_2", "b.xdc")],
+        [("synth_1", "constrs_2"), ("impl_1", "constrs_2")])
+    lines = [line.strip() for line in text.splitlines()]
+    start = lines.index("constrs_1(没有 run 使用):")
+    assert lines[start + 1].endswith("a.xdc")
+    assert lines[start + 2] == "constrs_2(用于 synth_1、impl_1):"
+    assert lines[start + 3].endswith("b.xdc")
+
+
+def test_single_constraint_set_stays_simple(tmp_path):
+    text = _xpr_with_constraint_sets(
+        tmp_path, [("constrs_1", "a.xdc")], [("impl_1", "constrs_1")])
+    assert "constrs_1(" not in text

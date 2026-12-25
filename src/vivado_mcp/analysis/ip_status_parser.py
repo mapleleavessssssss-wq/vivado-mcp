@@ -1,6 +1,6 @@
 """IP 状态解析器:把 Vivado ``report_ip_status -return_string`` 的表格翻成结构化数据。
 
-用途:``get_ip_status`` 工具。老项目打开后 Vivado 常会提示"N 个 IP 需要升级",
+用途:``get_ip_status`` 工具。老工程打开后 Vivado 常会提示"N 个 IP 需要升级",
 但用户不知道是哪些 / 升级风险多大。
 
 真实输出是 ``Project IP Instances`` 标题下的管道表格(节选):
@@ -200,7 +200,7 @@ def format_ip_status_report(report: IpStatusReport) -> str:
     if not report.ips:
         return (
             "=== IP 状态: 无 IP 或未能解析 ===\n"
-            "可能原因: 项目没有 IP 实例,或 Vivado 版本输出格式不兼容。\n"
+            "可能原因: 工程没有 IP 实例,或 Vivado 版本输出格式不兼容。\n"
             "原始输出前 500 字节:\n"
             + (report.raw_output[:500] if report.raw_output else "(空)")
         )
@@ -235,7 +235,11 @@ def format_ip_status_report(report: IpStatusReport) -> str:
         out.append(f"--- 已锁定 ({n_lock} 个) ---")
         for ip in report.locked:
             out.append(f"  {ip.name:<30}{ip.lock or ip.status}")
-        out.append("锁定通常是手动设的,要改 IP 需先 `set_property IS_LOCKED 0 [get_ips <name>]`。")
+        out.append(
+            "先看上面的锁定原因,或运行 run_tcl(\"report_ip_status -return_string\") 查看。"
+            "常见原因是 IP 版本旧或工程换了器件,用 upgrade_ip 升级后会解除锁定。"
+            "不要直接改 IS_LOCKED 属性。"
+        )
 
     if report.current:
         out.append("")

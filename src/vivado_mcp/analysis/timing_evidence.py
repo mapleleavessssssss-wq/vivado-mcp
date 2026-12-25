@@ -8,6 +8,8 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from vivado_mcp.analysis import run_status
+from vivado_mcp.analysis.drc_report import format_check_reports, parse_check_reports
 from vivado_mcp.analysis.timing_parser import TimingReport, summary_tokens
 from vivado_mcp.analysis.warning_parser import parse_pre_bitstream
 
@@ -17,6 +19,8 @@ _FIELDS = (
     "worst_slack_ns", "total_negative_slack_ns", "failing_endpoints", "total_endpoints",
 )
 _GROUPS = ("setup", "hold", "pulse_width")
+# CRITICAL WARNING 达到这个数量就判 BLOCK,烧板前检查和提交摘要共用
+CW_BLOCK_COUNT = 5
 
 
 def read_bounded_text(filename: str, limit: int) -> str:
@@ -46,7 +50,9 @@ def report_context(raw: str) -> tuple[str, dict]:
     stage = {
         "synthesized": "post-synth", "synthesised": "post-synth",
         "fully placed": "post-place", "placed": "post-place",
+        "physopt postplace": "post-place",
         "fully routed": "post-route", "routed": "post-route",
+        "physopt postroute": "post-route",
     }.get(state, "unknown")
     return stage, {
         "design": field("Design"), "device": field("Device"),
@@ -304,22 +310,76 @@ def compare_timing_baseline(current: dict, filename: str) -> dict:
     return result
 
 
+def stale_note(raw: str) -> str:
+    """Tcl 报告有 run 过期时的提示;没有过期或没查到时返回空字符串。"""
+    runs = list(dict.fromkeys(re.findall(r"^VMCP_RUN_STALE:(\S+)", raw, re.M)))
+    if not runs:
+        return ""
+    return f"{'、'.join(runs)} 的结果已过期: 运行之后改过源文件或约束,这些数字来自旧结果,请重新运行"
+
+
+def other_open_run(raw: str, impl_run: str) -> str:
+    """当前打开的设计是另一个 run 时返回它的名字,否则返回空字符串。"""
+    m = re.search(r"^VMCP_OPEN_RUN:(\S+)", raw, re.M)
+    return m.group(1) if m and m.group(1) != impl_run else ""
+
+
+def other_run_note(other: str, impl_run: str) -> str:
+    return (
+        f"当前打开的是 {other},时序数字属于 {other},不是 {impl_run};"
+        f"请先 run_tcl('open_run {impl_run}') 再查"
+    )
+
+
+def _failing_endpoints(metrics: dict) -> str:
+    """三类检查分别写失败端点数。只写 setup 会让 hold 违例显示成 0。"""
+    parts = []
+    for group, label in (("setup", "setup"), ("hold", "hold"), ("pulse_width", "pulse-width")):
+        values = metrics[group]
+        if values["failing_endpoints"] is not None:
+            parts.append(f"{label} {values['failing_endpoints']}/{values['total_endpoints']}")
+    return ", ".join(parts)
+
+
+def _next_steps(
+    impl_run: str, status: str, cw_count: int, timing_failed: bool,
+) -> list[str]:
+    """按原因给下一步。没布线时查严重警告只会得到"未找到日志"。"""
+    default = impl_run == "impl_1"
+    name_arg = "" if default else f"run_name='{impl_run}'"
+    steps = []
+    if run_status.is_error(status):
+        steps.append(f"运行 get_critical_warnings({name_arg}) 查看实现失败的原因")
+    elif run_status.is_running(status):
+        steps.append(f"实现还在运行,用 get_run_progress(run_name='{impl_run}') 查看进度,结束后再查")
+    elif status and status.upper() != "UNKNOWN" and not run_status.is_routed(status):
+        steps.append(f"先运行 run_implementation({name_arg}),完成布局布线")
+    if timing_failed:
+        steps.append("运行 get_timing_report() 查看最差路径,先解决时序")
+    if any("布通" in why for why in run_status.failures(status)):
+        steps.append("运行 run_tcl('report_route_status -return_string') 查看没有布通的网络")
+    if cw_count > 0 and not run_status.is_error(status):
+        steps.append(f"运行 get_critical_warnings({name_arg}) 查看严重警告,修复后再烧板")
+    return steps
+
+
 def format_readiness_evidence(
     pre_raw: str, timing_raw: str | None, timing_error_message: str, impl_run: str,
 ) -> tuple[str, list[str]]:
     """纯函数生成有限范围的 readiness 判定及需记录的降级原因。"""
     status, cw_count, samples = parse_pre_bitstream(pre_raw)
-    is_routed = bool(re.fullmatch(r"(?:route_design|write_bitstream) Complete!?", status))
     blockers, warnings, diagnostics = [], [], []
     degraded = False
-    if "ERROR" in status.upper():
+    if run_status.is_error(status):
         blockers.append(f"{impl_run} 执行错误: {status}")
     elif not status or status.upper() == "UNKNOWN":
         warnings.append(f"{impl_run} 状态无法读取")
         degraded = True
-    elif not is_routed:
+    elif not run_status.is_routed(status):
         blockers.append(f"{impl_run} 未完成布线(当前状态: {status})")
-    if cw_count >= 5:
+    else:
+        blockers.extend(f"{impl_run} 已布线,但{why}" for why in run_status.failures(status))
+    if cw_count >= CW_BLOCK_COUNT:
         blockers.append(f"CRITICAL WARNING 数量过多: {cw_count} 条")
     elif cw_count > 0:
         warnings.append(f"存在 {cw_count} 条 CRITICAL WARNING,建议排查")
@@ -327,7 +387,23 @@ def format_readiness_evidence(
         warnings.append("CRITICAL WARNING 无法读取，不能视为 0 条")
         degraded = True
 
+    # 没布线时还没有这两份报告,目录里有也是以前留下的
+    checks = parse_check_reports(pre_raw) if run_status.is_routed(status) else []
+    for check in checks:
+        if check.old_note:
+            warnings.append(check.old_note)
+        elif check.headline:
+            (blockers if check.blocking else warnings).append(check.headline)
+
     timing_line = ""
+    timing_failed = any("时序" in why for why in run_status.failures(status))
+    if stale := stale_note(pre_raw):
+        warnings.append(stale)
+    other = other_open_run(pre_raw, impl_run)
+    # 还没布线时,打开综合设计看估算是正常用法;已经布线却打开着别的 run 才要提醒
+    foreign = bool(other) and run_status.is_routed(status)
+    if foreign:
+        warnings.append(other_run_note(other, impl_run))
     if timing_raw is None:
         warnings.append(f"未能读取时序摘要: {timing_error_message}")
         diagnostics.append(f"check_bitstream_readiness 时序查询失败: {timing_error_message}")
@@ -338,15 +414,19 @@ def format_readiness_evidence(
         if stage == "unknown":
             stage, _ = physical_design_stage(pre_raw)
         verdict = evidence_verdict(metrics, parse_status, stage)
-        if verdict["status"] == "violated":
+        # 打开的是另一个 run 时,它的违例不能算到 impl_run 头上
+        if verdict["status"] == "violated" and not foreign:
+            timing_failed = True
             blockers.append("时序违例(setup/hold/pulse-width 摘要未满足)")
         warnings.extend(constraint_gaps(timing_raw))
         if parse_status == "ok":
             setup, hold = metrics["setup"], metrics["hold"]
+            wpws = metrics["pulse_width"]["worst_slack_ns"]
             timing_line = (
                 f"  WNS = {setup['worst_slack_ns']:+.3f} ns  "
                 f"WHS = {hold['worst_slack_ns']:+.3f} ns  "
-                f"失败端点 = {setup['failing_endpoints']}/{setup['total_endpoints']}"
+                + (f"WPWS = {wpws:+.3f} ns  " if wpws is not None else "")
+                + f"失败端点: {_failing_endpoints(metrics)}"
             )
             if stage != "post-route":
                 warnings.append(f"当前报告阶段 {stage}，未确认布线后时序")
@@ -382,9 +462,10 @@ def format_readiness_evidence(
         verdict_text += " [DEGRADED]"
     out = [f"=== 烧板前检查: {verdict_text} ===", f"实现状态: {status or 'UNKNOWN'}",
            f"CRITICAL WARNING: {cw_count if cw_count >= 0 else '无法读取'}",
-           "范围: 不代替约束覆盖、CDC、DRC、供电/引脚及硬件功能验证。"]
+           "范围: 不代替约束覆盖、CDC、供电/引脚及硬件功能验证。"]
     if timing_line:
-        out.extend(["时序摘要:", timing_line])
+        out.extend([f"时序摘要({other}):" if other else "时序摘要:", timing_line])
+    out.extend(format_check_reports(checks, impl_run, pre_raw))
     for title, marker, messages in (("阻塞问题:", "X", blockers), ("风险提示:", "!", warnings)):
         if messages:
             out.extend(["", title])
@@ -392,6 +473,12 @@ def format_readiness_evidence(
     if samples and cw_count > 0:
         out.extend(["", f"CRITICAL WARNING 样本(前 {min(len(samples), 5)} 条):"])
         out.extend(f"  - {sample}" for sample in samples[:5])
-    if blockers:
-        out.extend(["", "建议: 运行 get_critical_warnings 查看详情,修复后再烧板。"])
+    steps = _next_steps(impl_run, status, cw_count, timing_failed)
+    if kinds := [c.kind for c in checks if c.headline and not c.old_note]:
+        steps.append(f"按上面 {'、'.join(kinds)} 里的处理办法修改,再重新运行实现")
+    if old := [c.kind for c in checks if c.old_note]:
+        steps.append(f"用上面给出的命令重新生成 {'、'.join(old)} 报告,再查一次")
+    if steps:
+        out.extend(["", "下一步:"])
+        out.extend(f"  {n}. {step}" for n, step in enumerate(steps, 1))
     return "\n".join(out), diagnostics

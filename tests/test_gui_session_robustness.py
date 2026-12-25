@@ -335,8 +335,8 @@ class TestWorkdir:
             h = await harness.spawn()
         assert h.spawned["kwargs"]["cwd"] is None, "退回继承调用方目录"
         assert "未使用独立工作目录" in h.banner
-        assert "非 ASCII" in h.banner
-        assert "非 ASCII" in caplog.text
+        assert "非英文字符" in h.banner
+        assert "非英文字符" in caplog.text
         assert h.sess.status_dict()["cwd"] == str(Path.cwd())
         assert not (chinese / "vivado-mcp" / "sessions").exists()
 
@@ -1710,3 +1710,23 @@ class TestDeadRecordLifecycle:
         h.sess.stop = stop_with_race
         assert await session_manager.stop_session("s") == "会话 's' 已关闭。"
         assert session_manager.dead_report("s") is None
+
+
+async def test_empty_command_is_not_sent(harness):
+    """旧版服务脚本收到空请求会断开,会话随之作废,重新启动又会结束还在运行的 Vivado。"""
+    h = await harness.spawn()
+    for command in ("", " \n"):
+        with pytest.raises(ValueError, match="命令是空的"):
+            await h.sess.execute(command, timeout=5.0)
+    assert h.fake.commands == []
+    assert (await h.sess.execute("puts x", timeout=5.0)).output == "OK:puts x"
+
+
+async def test_return_from_an_older_script_is_explained(harness):
+    """旧版脚本回 2 时分不清是不是错误,仍按错误处理,但要说明原因。"""
+    fake = FakeVivado()
+    fake.on_command = lambda _text: _resp("before", rc=2)
+    h = await harness.spawn(fake=fake)
+    result = await h.sess.execute("puts before; return", timeout=5.0)
+    assert result.is_error
+    assert result.output.startswith("before") and "重启 Vivado" in result.output

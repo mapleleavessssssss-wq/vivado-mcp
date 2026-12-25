@@ -57,8 +57,8 @@ class LtxProbe:
 
     @property
     def width(self) -> int:
-        """probe 位宽 = rightIndex - leftIndex + 1。"""
-        return self.right_index - self.left_index + 1
+        """probe 位宽。两个下标哪个大都可能。"""
+        return abs(self.right_index - self.left_index) + 1
 
 
 @dataclass(frozen=True)
@@ -100,6 +100,11 @@ class LtxConfig:
     def dbg_hubs(self) -> tuple[LtxCore, ...]:
         """仅 dbg_hub 核。"""
         return tuple(c for c in self.cores if c.is_dbg_hub)
+
+    @property
+    def other_cores(self) -> tuple[LtxCore, ...]:
+        """ILA 和 dbg_hub 之外的调试核，如 VIO。"""
+        return tuple(c for c in self.cores if not c.is_ila and not c.is_dbg_hub)
 
     def to_dict(self) -> dict:
         """转换为可 JSON 序列化的字典。"""
@@ -295,8 +300,9 @@ def format_ltx(result: LtxConfig) -> str:
 
     if not ila_cores:
         lines.append("（未发现 ILA 核）")
-    for core in ila_cores:
-        lines.append(f"--- ILA: {core.name} ---")
+    for core in (*ila_cores, *result.other_cores):
+        kind = "ILA" if core.is_ila else f"其他调试核({core.core_type or '类型未知'})"
+        lines.append(f"--- {kind}: {core.name} ---")
         if core.ip_name:
             lines.append(f"  IP: {core.ip_name}  规格: {core.spec}")
         if not core.probes:

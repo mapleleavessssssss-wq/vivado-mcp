@@ -5,6 +5,7 @@ from pathlib import Path
 
 import pytest
 
+from vivado_mcp.analysis.warning_parser import _KNOWN_CATEGORIES
 from vivado_mcp.server import mcp
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -111,3 +112,13 @@ def test_language_versions_have_same_structure(english):
         return headings, len(re.findall(r"^\|", prose, re.M)), len(re.findall(r"^```", text, re.M))
 
     assert shape(english) == shape(english.replace(".en.md", ".md"))
+
+
+@pytest.mark.parametrize(("page", "text"), [
+    ("README.md", "内置 {} 种 Vivado 错误编号"),
+    ("README.en.md", "fixes for {} Vivado message IDs"),
+    ("docs/TOOLS.md", "其中 {} 种附有修复建议"),
+    ("docs/TOOLS.en.md", "included for {} IDs"),
+])
+def test_number_of_known_messages_matches_the_code(page, text):
+    assert text.format(len(_KNOWN_CATEGORIES)) in _read(page)

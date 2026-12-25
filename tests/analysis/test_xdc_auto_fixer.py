@@ -74,8 +74,12 @@ def test_kc705_uses_lvcmos25(tmp_path):
 
 # -- CLOCK_NO_PERIOD ---------------------------------------------------------- #
 
+# Basys3 的板载 100 MHz 时钟在 W5
+_BOARD_CLK = "set_property -dict {PACKAGE_PIN W5 IOSTANDARD LVCMOS33} [get_ports clk]\n"
+
+
 def test_clock_no_period_known_board(tmp_path):
-    xdc = _write(tmp_path, "clk.xdc", "create_clock -name sys_clk [get_ports clk]\n")
+    xdc = _write(tmp_path, "clk.xdc", _BOARD_CLK + "create_clock -name sys_clk [get_ports clk]\n")
     rep = plan_fixes([xdc], board="basys3")
     # lint 检出 CLOCK_NO_PERIOD,board=basys3 => period=10.0
     clock_patches = [p for p in rep.patches if p.rule == "CLOCK_NO_PERIOD"]
@@ -93,7 +97,7 @@ def test_clock_no_period_unknown_board_skipped(tmp_path):
 
 
 def test_clock_apply_modifies_line(tmp_path):
-    xdc = _write(tmp_path, "clk.xdc", "create_clock -name sys_clk [get_ports clk]\n")
+    xdc = _write(tmp_path, "clk.xdc", _BOARD_CLK + "create_clock -name sys_clk [get_ports clk]\n")
     rep = plan_fixes([xdc], board="basys3")
     apply_fixes(rep)
     new = xdc.read_text(encoding="utf-8")
@@ -441,12 +445,12 @@ def test_inserted_iostd_is_valid_tcl(tmp_path):
     "create_clock -name sys_clk [get_ports clk]; # 系统时钟",
 ])
 def test_fixed_create_clock_is_valid_tcl(tmp_path, line):
-    xdc = _write(tmp_path, "clk.xdc", line + "\n")
+    xdc = _write(tmp_path, "clk.xdc", _BOARD_CLK + line + "\n")
     apply_fixes(plan_fixes([xdc], board="basys3"))
     text = xdc.read_text(encoding="utf-8")
     assert re.search(r";\s*#.*auto-fixed", text)
     assert ";;" not in text.replace(" ", "")
-    assert _tcl_commands(text) == [
+    assert _tcl_commands(text)[1:] == [
         ["create_clock", "-period", "10.0", "-name", "sys_clk", "clk"],
     ]
 
@@ -488,7 +492,7 @@ def test_tcl_variable_port_skipped(tmp_path):
     original = xdc.read_bytes()
     rep = plan_fixes([xdc], board="basys3")
     assert rep.patches == []
-    assert any(i.rule == "MISSING_IOSTANDARD" for i in rep.skipped)
+    assert any(i.rule == "NOT_CHECKED" for i in rep.skipped)
     apply_fixes(rep)
     assert xdc.read_bytes() == original
 
@@ -539,12 +543,14 @@ def test_apply_only_adds_patch_line(tmp_path, raw):
 
 def test_modify_keeps_other_line_endings(tmp_path):
     xdc = tmp_path / "clk.xdc"
-    xdc.write_bytes(b"# a\r\ncreate_clock -name c [get_ports clk]\n# b\r\n# c\n")
+    xdc.write_bytes(
+        b"# a\r\ncreate_clock -name c [get_ports clk]\n# b\r\n# c\n" + _BOARD_CLK.encode()
+    )
     apply_fixes(plan_fixes([xdc], board="basys3"))
     lines = xdc.read_bytes().split(b"\n")
     assert lines[0] == b"# a\r"
     assert b"-period 10.0" in lines[1] and not lines[1].endswith(b"\r")
-    assert lines[2:] == [b"# b\r", b"# c", b""]
+    assert lines[2:] == [b"# b\r", b"# c", _BOARD_CLK.strip().encode(), b""]
 
 
 # -- 失败时不得丢掉已有备份 ------------------------------------------------------ #
@@ -589,3 +595,96 @@ def test_backup_failure_keeps_previous_backup(tmp_path, monkeypatch):
     assert "创建备份" in applied.failed_files[0][1]
     assert xdc.read_bytes() == original
     assert bak.read_bytes() == previous
+
+
+class TestPinsThatNeedNoSingleEndedStandard:
+    """差分对和收发器引脚不能补 LVCMOS33:差分缓冲配单端电平,布局会报错。"""
+
+    def _plan(self, tmp_path, *ports):
+        f = tmp_path / "pins.xdc"
+        f.write_text(
+            "".join(f"set_property PACKAGE_PIN A{i} [get_ports {{{p}}}]\n"
+                    for i, p in enumerate(ports)),
+            encoding="utf-8",
+        )
+        report = plan_fixes([f])
+        return [p.after_text for p in report.patches], report.skipped
+
+    @pytest.mark.parametrize("pair", [
+        ("sys_clk_p", "sys_clk_n"), ("dq_p[3]", "dq_n[3]"), ("CLK_P", "CLK_N"),
+    ])
+    def test_differential_pair_is_left_to_the_user(self, tmp_path, pair):
+        patches, skipped = self._plan(tmp_path, *pair)
+        assert patches == []
+        assert [i.port for i in skipped] == list(pair)
+        assert "差分电平标准" in skipped[0].message
+
+    @pytest.mark.parametrize("port", [
+        "pcie_7x_mgt_rtl_0_rxp[0]", "pcie_txn[7]", "gt_rxp_in[1]", "sfp0_tx_p", "gth_txp",
+    ])
+    def test_transceiver_lane_is_not_a_problem(self, tmp_path, port):
+        patches, skipped = self._plan(tmp_path, port)
+        assert patches == [] and skipped == []
+
+    @pytest.mark.parametrize("port", ["rst_n", "uart_rx", "step", "uart_rxp", "ledp", "cs_n[0]"])
+    def test_ordinary_ports_are_still_fixed(self, tmp_path, port):
+        patches, _ = self._plan(tmp_path, port, "btn")
+        assert len(patches) == 2
+
+    def test_symlinked_file_stays_a_symlink(self, tmp_path):
+        real = tmp_path / "real.xdc"
+        real.write_text("set_property PACKAGE_PIN A1 [get_ports led]\n", encoding="utf-8")
+        link = tmp_path / "link.xdc"
+        try:
+            link.symlink_to(real)
+        except OSError:
+            pytest.skip("当前用户不能创建符号链接")
+        apply_fixes(plan_fixes([link]))
+        assert link.is_symlink()
+        assert "IOSTANDARD" in real.read_text(encoding="utf-8")
+
+
+# -- 只有板载时钟的周期能从板卡名推出来 ------------------------------------------ #
+
+@pytest.mark.parametrize("pins", [
+    "set_property -dict {PACKAGE_PIN H4 IOSTANDARD LVCMOS33} [get_ports eth_rx_clk]\n",
+    "",  # 没有引脚约束,不知道接到哪里
+])
+def test_other_clocks_are_left_to_the_user(tmp_path, pins):
+    """以太网接收时钟是 25 或 125 MHz,补成板载的 100 MHz 会让时序结论全错。"""
+    xdc = _write(tmp_path, "eth.xdc",
+        _BOARD_CLK + pins + "create_clock -name eth_rx [get_ports eth_rx_clk]\n")
+    rep = plan_fixes([xdc], board="basys3")
+    assert rep.patches == []
+    [skipped] = rep.skipped
+    assert "eth_rx_clk" in skipped.message and "W5" in skipped.message
+
+
+def test_board_clock_pin_in_another_file(tmp_path):
+    pins = _write(tmp_path, "pins.xdc", _BOARD_CLK)
+    clocks = _write(tmp_path, "clocks.xdc", "create_clock -name c [get_ports {clk}]\n")
+    [patch] = plan_fixes([pins, clocks], board="basys3").patches
+    assert "-period 10.0" in patch.after_text
+
+
+def test_iostd_goes_after_the_whole_multiline_command(tmp_path):
+    """花括号跨行时,补的行不能插进花括号里面。"""
+    xdc = _write(tmp_path, "ml.xdc",
+        "set_property -dict {\n    PACKAGE_PIN U16\n} [get_ports {led[0]}]\n# end\n")
+    apply_fixes(plan_fixes([xdc], board="basys3"))
+    text = xdc.read_text(encoding="utf-8")
+    assert text.splitlines()[3].startswith("set_property IOSTANDARD LVCMOS33")
+    assert _tcl_commands(text)[1] == ["set_property", "IOSTANDARD", "LVCMOS33", "led[0]"]
+
+
+def test_multiline_create_clock_is_not_rewritten(tmp_path):
+    xdc = _write(tmp_path, "ml.xdc",
+        _BOARD_CLK + "create_clock -name c -waveform {\n0 5} [get_ports clk]\n")
+    assert plan_fixes([xdc], board="basys3").patches == []
+
+
+@pytest.mark.parametrize("path", ["", "."])
+def test_empty_path_or_directory_is_skipped(path):
+    rep = plan_fixes([path], board="basys3")
+    assert rep.patches == []
+    assert [i.rule for i in rep.skipped] == ["FILE_NOT_FOUND"]

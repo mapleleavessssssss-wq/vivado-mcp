@@ -305,9 +305,8 @@ class TestAsciiPathCheck:
         from vivado_mcp.tools.session_tools import _check_ascii_paths
         warn = _check_ascii_paths("D:/项目/Vivado/2019.1/bin/vivado.bat")
         assert "警告" in warn
-        assert "非 ASCII" in warn
+        assert "非英文字符" in warn
         assert "TclStackFree" in warn
-        assert "ASCII" in warn
         assert "D:/项目/Vivado" in warn
 
     def test_empty_vivado_path_still_checks_cwd(self, tmp_path, monkeypatch):
@@ -330,10 +329,8 @@ class TestAsciiPathCheck:
         """
         from vivado_mcp.tools.session_tools import _check_ascii_paths
         warn = _check_ascii_paths("D:/项目/Vivado/2019.1/bin/vivado.bat")
-        # GUI session 范围扩展提示必须存在
-        assert "GUI session" in warn or "open_project" in warn
-        # 仍保留原有综合输出目录提示
-        assert ".runs/" in warn or "输出目录" in warn
+        assert "打开工程" in warn and "cd" in warn
+        assert "综合" in warn
 
 
 _CURDIR_VAR = "NoDefaultCurrentDirectoryInExePath"
@@ -551,19 +548,13 @@ class TestAsciiPathScopeAnnotation:
     def test_warning_lists_affected_write_commands(self):
         from vivado_mcp.tools.session_tools import _check_ascii_paths
         warn = _check_ascii_paths("D:/项目/Vivado/2019.1/bin/vivado.bat")
-        # 写入类命令明确列出
-        assert "create_project" in warn
-        assert "synth_design" in warn or "launch_runs" in warn
-        assert "launch_simulation" in warn
+        for action in ("新建工程", "综合", "实现", "仿真"):
+            assert action in warn
 
     def test_warning_lists_safe_readonly_commands(self):
         from vivado_mcp.tools.session_tools import _check_ascii_paths
         warn = _check_ascii_paths("D:/项目/Vivado/2019.1/bin/vivado.bat")
-        # 只读 op 明确不踩,可忽略
-        assert "open_wave_database" in warn
-        assert "report_" in warn or "report_*" in warn or "report" in warn
-        # 必须有"可忽略"的明确语义
-        assert "可忽略" in warn or "不踩" in warn or "不受影响" in warn
+        assert "只查看波形和报告不受影响" in warn
 
 
 class TestStartSessionFailureCleanup:
@@ -948,3 +939,8 @@ class TestTclServerScript:
         assert f"IDLE_PORT={alloc_port}" in out, out
         assert "rebind" not in out, "延迟回调不能关掉分配端口重开"
         assert out.count("server ready on port") == 1, out
+
+
+async def test_session_id_with_trailing_newline_is_rejected(session_manager):
+    with pytest.raises(ValueError, match="session_id"):
+        session_manager.get("default\n")

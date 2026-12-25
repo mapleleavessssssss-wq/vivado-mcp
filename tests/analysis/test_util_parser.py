@@ -371,3 +371,15 @@ def test_unreadable_core_row_is_reported_not_dropped():
     r = parse_utilization(REAL_7SERIES_SYNTH.replace("| 30618 |", "|   n/a |"))
     assert "Slice LUTs" in r.parse_error
     assert "[DEGRADED]" in format_utilization_report(r)
+
+
+def test_ultrascale_clock_resources_are_listed():
+    raw = (
+        "|        Site Type       | Used | Fixed | Available | Util% |\n"
+        "| GLOBAL CLOCK BUFFERs   |  230 |     0 |       240 | 95.83 |\n"
+        "|   BUFGCE               |    5 |     0 |       120 |  4.17 |\n"
+        "| MMCM                   |    1 |     0 |        10 | 10.00 |\n"
+    )
+    r = parse_utilization(raw)
+    assert [x.name for x in r.resources] == ["GLOBAL CLOCK BUFFERs", "BUFGCE", "MMCM"]
+    assert "[CRITICAL]" in format_utilization_report(r)

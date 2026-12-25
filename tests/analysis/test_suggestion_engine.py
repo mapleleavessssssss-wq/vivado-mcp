@@ -1,6 +1,13 @@
 """suggestion_engine 单元测试。"""
 
-from vivado_mcp.analysis.project_parser import ProjectFile, ProjectInfo
+import pytest
+
+from vivado_mcp.analysis.project_parser import (
+    ProjectFile,
+    ProjectInfo,
+    format_project_info,
+    parse_project_info,
+)
 from vivado_mcp.analysis.suggestion_engine import format_suggestion, suggest_next
 
 
@@ -223,3 +230,57 @@ def test_format_contains_stage_and_actions():
     assert "ready_to_synth" in text
     assert "建议动作" in text
     assert "run_synthesis" in text
+
+
+def _built(synth="synth_design Complete!", impl="", **stale):
+    info = _make_info(
+        with_source=True, with_xdc=True, top="top", synth_status=synth, impl_status=impl
+    )
+    for name, value in stale.items():
+        setattr(info, name, value)
+    return suggest_next(info)
+
+
+@pytest.mark.parametrize(
+    ("impl", "stage"),
+    [
+        ("No run", "ready_to_impl"),
+        ("Not started", "ready_to_impl"),
+        ("Queued...", "impl_running"),
+        ("Running place_design...", "impl_running"),
+        ("place_design Complete!", "impl_partial"),
+        ("route_design Canceled", "impl_partial"),
+        ("route_design Complete, Failed Timing!", "impl_not_clean"),
+        ("route_design Complete, Failed Timing & Nets!", "impl_not_clean"),
+        ("phys_opt_design (Post-Route) Complete!", "ready_to_bitstream"),
+        ("write_bitstream Complete!", "ready_to_program"),
+    ],
+)
+def test_implementation_states(impl, stage):
+    assert _built(impl=impl).stage == stage
+
+
+@pytest.mark.parametrize("synth", ["Running synth_design...", "Queued..."])
+def test_running_synthesis_is_not_started_again(synth):
+    sug = _built(synth=synth)
+    assert sug.stage == "synth_running"
+    assert not any("run_synthesis" in a for a in sug.actions)
+
+
+def test_outdated_results_are_rebuilt_first():
+    """源文件改过之后,旧的比特流不能再建议拿去烧板。"""
+    done = "write_bitstream Complete!"
+    assert _built(impl=done, synth_outdated=True).stage == "synth_outdated"
+    assert _built(impl=done, impl_outdated=True).stage == "impl_outdated"
+
+
+def test_outdated_flags_are_parsed_and_shown():
+    raw = (
+        "VMCP_PROJ:project_name=p\nVMCP_PROJ:synth_status=synth_design Complete!\n"
+        "VMCP_PROJ:impl_status=Not started\nVMCP_PROJ:synth_outdated=1\n"
+        "VMCP_PROJ:impl_outdated=0"
+    )
+    info = parse_project_info(raw)
+    assert (info.synth_outdated, info.impl_outdated) == (True, False)
+    text = format_project_info(info)
+    assert text.count("结果过期") == 1

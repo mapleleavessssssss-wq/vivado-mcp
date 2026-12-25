@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import pathlib
 
+import pytest
+
 from vivado_mcp.analysis.warning_parser import (
     BatStepResult,
     CriticalWarning,
@@ -217,11 +219,44 @@ class TestGroupWarnings:
     def test_known_category(self):
         """已知 warning_id 映射到正确的分类标签。"""
         cw_list = [
-            CriticalWarning("Vivado 12-1411", "msg", 1, "a.xdc", "p", "A1"),
+            CriticalWarning("DRC NSTD-1", "msg", 1, "a.xdc", "p", "A1"),
         ]
         groups = group_warnings(cw_list)
-        assert groups[0].category == "GT_PIN_CONFLICT"
-        assert "GT端口" in groups[0].suggestion
+        assert groups[0].category == "UNSPECIFIED_IOSTANDARD"
+
+    @pytest.mark.parametrize("message", [
+        "Cannot set LOC property of ports, Site location is not valid [C:/p/basys3.xdc:7]",
+        "Cannot set LOC property of port led[0], already occupied",
+        "Cannot set LOC property of port uart_tx, invalid site",
+        "Cannot set LOC property of port budgt_reg, invalid site",
+    ])
+    def test_12_1411_on_ordinary_pins(self, message):
+        """普通引脚写错最常见。以前一律说成 GT 冲突,建议删掉引脚约束。"""
+        cws = parse_critical_warnings(f"VMCP_CW:9|CRITICAL WARNING: [Vivado 12-1411] {message}")
+        group = group_warnings(cws)[0]
+        assert "GT" not in group.category + group.suggestion
+        for cause in ("无效", "占用", "重复约束"):
+            assert cause in group.suggestion
+
+    @pytest.mark.parametrize("name", [
+        "pcie_7x_mgt_rtl_0_rxp[0]", "gtp_refclk_p", "gt_rxn", "sfp_txp", "GTPE2_CHANNEL_X0Y4",
+    ])
+    def test_12_1411_on_gt_pins(self, name):
+        message = f"CRITICAL WARNING: [Vivado 12-1411] Cannot set LOC property of port {name},"
+        gt = CriticalWarning("Vivado 12-1411", message, 1, "a.xdc", name, "")
+        led = CriticalWarning("Vivado 12-1411", "port led", 2, "a.xdc", "led", "")
+        assert group_warnings([gt])[0].category == "GT_PIN_CONFLICT"
+        assert "inspect_ip_params(ip_name=" in group_warnings([gt])[0].suggestion
+        mixed = group_warnings([gt, led])[0].suggestion
+        assert "已被别的端口占用" in mixed and "其中 1 条是 GT 端口" in mixed
+
+    def test_port_is_a_whole_word(self):
+        """"timing summary report for details" 里的 report 不是端口。"""
+        cw = parse_critical_warnings(
+            "VMCP_CW:9|CRITICAL WARNING: [Timing 38-282] The design failed to meet the timing "
+            "requirements. Please see the timing summary report for details."
+        )[0]
+        assert cw.port == ""
 
     def test_unknown_category(self):
         """未知 warning_id 分类为 UNKNOWN，使用通用建议。"""
@@ -848,3 +883,21 @@ class TestParseBatRunOutput:
         rc, out = parse_bat_run_output(raw)
         assert rc == 0
         assert out == "real"
+
+
+@pytest.mark.parametrize(("message", "category", "hint"), [
+    # 12-180 和 17-55 的原文取自真实的 Vivado 2019.1 日志
+    ("[Vivado 12-180] No cells matched '*pipe_lane*gtxe2_channel_i'.",
+     "CELL_NOT_FOUND", "get_cells"),
+    ("[Common 17-55] 'set_property' expects at least one object. [top.xdc:3]",
+     "OBJECT_NOT_FOUND", "没有生效"),
+    ("[Synth 8-439] module 'blk_mem_gen_0' not found [top.v:12]",
+     "MODULE_NOT_FOUND", "generate_target"),
+    ("[Synth 8-27] procedural assign not supported [top.v:30]", "UNSUPPORTED_SYNTAX", "可综合"),
+    ("[Vivado 12-1790] Evaluation License Warning: This design contains one or more IP cores",
+     "EVALUATION_LICENSE", "许可证"),
+])
+def test_category_matches_what_the_message_says(message, category, hint):
+    (group,) = group_warnings(parse_critical_warnings(f"VMCP_CW:1|CRITICAL WARNING: {message}"))
+    assert group.category == category
+    assert hint in group.suggestion

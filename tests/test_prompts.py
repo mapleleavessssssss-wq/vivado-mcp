@@ -112,7 +112,9 @@ def test_prompts_are_compact_and_include_common_safety_contract():
         body = function()
         if function.__name__ in SHARED_SKILLS:
             continue
-        assert 1500 <= len(body) <= 3600, (function.__name__, len(body))
+        workflow, _, notes = body.partition("## XSim 命令注意事项")
+        assert 1500 <= len(workflow) <= 3600, (function.__name__, len(workflow))
+        assert len(notes) <= 3600, (function.__name__, len(notes))
         for marker in required:
             assert marker in body, (function.__name__, marker)
 
@@ -159,3 +161,19 @@ def test_high_risk_prompts_have_domain_specific_gates():
     assert "simulation_verdict" in bodies["waveform_debug"]
     for name in ("cdc_audit", "debug_timing", "constraints_authoring"):
         assert "report_bus_skew" in bodies[name]
+
+
+async def test_xsim_notes_live_in_the_prompt_not_in_run_tcl():
+    """run_tcl 的说明每次对话都占上下文,仿真细节只放在 Prompt 里,并且一条不丢。"""
+    tools = {tool.name: tool.description for tool in await mcp.list_tools()}
+    assert "simulation_bringup" in tools["run_tcl"]
+    assert len(tools["run_tcl"]) < 1500
+
+    body = {function.__name__: function() for function in PROMPT_FUNCTIONS}["simulation_bringup"]
+    for keyword in (
+        "-into $g", "current_scope", "get_scopes", "size > 1", "remove_wave [get_waves *]",
+        "xsim -tclbatch", "if-generate", "gen_ch[0]", "wave_markers", "$finish", "lmap",
+        "create_bd_port", "$display", "startup_log", "[$var]", "必须小写", "smag", "`signed`",
+        "STYLE_ANALOG", "AnalogInterpolation", "get_wave_prop", "FILE_PATH", "HEIGHT",
+    ):
+        assert keyword in body, keyword

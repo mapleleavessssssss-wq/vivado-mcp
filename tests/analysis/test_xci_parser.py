@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -225,3 +226,70 @@ class TestFormatXciCompare:
         text = format_xci_compare(result)
 
         assert "缺失" in text
+
+
+def _json_xci(freq: str = "100.0") -> str:
+    """结构按 GitHub 上公开的新版 .xci 写,字段名和层级与真实文件一致。"""
+    return json.dumps({
+        "schema": "xilinx.com:schema:json_instance:1.0",
+        "ip_inst": {
+            "xci_name": "clk_core",
+            "component_reference": "xilinx.com:ip:clk_wiz:6.0",
+            "ip_revision": "15",
+            "parameters": {
+                "component_parameters": {
+                    "USER_CLK_FREQ0": [
+                        {"value": freq, "resolve_type": "user", "format": "float", "usage": "all"}
+                    ],
+                },
+                "model_parameters": {"C_AUTO_PRIMITIVE": [{"value": "MMCM"}]},
+                "project_parameters": {"ARCHITECTURE": [{"value": "artix7"}]},
+                "runtime_parameters": {"IPREVISION": [{"value": "15"}]},
+            },
+            "boundary": {"ports": {}},
+        },
+    })
+
+
+class TestJsonFormat:
+    """新版 Vivado 的 .xci 是 JSON,以前会报 XML 解析失败。"""
+
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+    def test_fields_and_parameter_names_match_the_xml_form(self, tmp_path, encoding):
+        f = tmp_path / "clk_core.xci"
+        f.write_text(_json_xci(), encoding=encoding)
+        cfg = parse_xci(str(f))
+        assert (cfg.ip_name, cfg.instance_name, cfg.ip_version) == ("clk_wiz", "clk_core", "6.0")
+        assert cfg.params == {
+            "PARAM_VALUE.USER_CLK_FREQ0": "100.0",
+            "MODELPARAM_VALUE.C_AUTO_PRIMITIVE": "MMCM",
+            "PROJECT_PARAM.ARCHITECTURE": "artix7",
+            "RUNTIME_PARAM.IPREVISION": "15",
+        }
+
+    def test_two_files_can_be_compared(self, tmp_path):
+        a, b = tmp_path / "a.xci", tmp_path / "b.xci"
+        a.write_text(_json_xci("100.0"), encoding="utf-8")
+        b.write_text(_json_xci("125.0"), encoding="utf-8")
+        result = compare_xci_configs(parse_xci(str(a)), parse_xci(str(b)))
+        assert result.ip_match
+        assert [(d.param_name, d.value_a, d.value_b) for d in result.diffs] == [
+            ("USER_CLK_FREQ0", "100.0", "125.0")
+        ]
+
+    @pytest.mark.parametrize("text", ["{", "{}", '{"ip_inst": []}'])
+    def test_broken_file_has_a_clear_error(self, tmp_path, text):
+        f = tmp_path / "x.xci"
+        f.write_text(text, encoding="utf-8")
+        with pytest.raises(ValueError, match="JSON 解析失败|ip_inst"):
+            parse_xci(str(f))
+
+
+def test_same_parameters_but_different_ip_version():
+    """参数都相同、版本不同:以前最后一句说"配置完全相同"。"""
+    a = XciConfig("a.xci", "xdma", "xdma_0", "4.1", {"PARAM_VALUE.X": "1"})
+    b = XciConfig("b.xci", "xdma", "xdma_0", "4.2", {"PARAM_VALUE.X": "1"})
+    text = format_xci_compare(compare_xci_configs(a, b))
+    assert "完全相同" not in text
+    assert "A 是 xdma 4.1，B 是 xdma 4.2" in text
+    assert "IP 类型或版本不同" in text

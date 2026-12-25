@@ -1,17 +1,18 @@
 """违例路径模式嗅探器 —— 从 ``REPORT_VIOLATING_PATHS`` Tcl 脚本输出
-解析单条违例路径,并按 6 种模式给出中文修复建议。
+解析单条违例路径,并按 7 种模式给出中文修复建议。
 
 该模块从 ``timing_parser.py`` 拆出,只关心"违例路径深度分析"这一职责:
 ``TimingReport`` 表格分析仍在 ``timing_parser.py``,两者通过
 ``timing_parser.py`` re-export 保持向后兼容。
 
 模式优先级(高→低):
-    1. CDC          跨时钟域 → 加同步器或 false_path
+    1. CDC          跨时钟域 → 先确认两个时钟是否同源,异步的才加同步器和例外约束
     2. IO_UNREGISTERED  起/止点是顶层端口 → 加 IOB 寄存器
     3. CLOCK_SKEW   时钟偏斜是违例主因 → 查时钟关系/时钟缓冲/约束
-    4. HIGH_FANOUT  route 延迟 >= 3x logic 延迟 → max_fanout/物理约束
-    5. LONG_COMBO   levels > 15 或 logic >= 2x route → 切流水线寄存器
-    6. UNKNOWN      兜底
+    4. HOLD         保持时间违例 → 看偏斜和约束,重跑布线(加流水线没有用)
+    5. HIGH_FANOUT  route 延迟 >= 3x logic 延迟 → max_fanout/物理约束
+    6. LONG_COMBO   levels > 15 或 logic >= 2x route → 切流水线寄存器
+    7. UNKNOWN      兜底
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from dataclasses import dataclass
 # 违例路径块用到的正则(与 timing_parser 中重名的几条故意各自维护一份,
 # 让两个解析器互不依赖,后续单独演化时不会互相牵动)
 _SLACK_RE = re.compile(r"Slack\s+\((MET|VIOLATED)\)\s*:\s*([-\d.]+)\s*ns")
+# 任何一条路径的开头。没有约束的路径写作 "Slack:  inf",没有 (MET)/(VIOLATED)
+_ANY_SLACK_RE = re.compile(r"^\s*Slack\s*(?:\(\w+\)\s*)?:")
 _SOURCE_RE = re.compile(r"^\s+Source:\s+(.+)")
 _DEST_RE = re.compile(r"^\s+Destination:\s+(.+)")
 
@@ -217,7 +220,7 @@ def parse_violating_paths(output: str) -> list[ViolatingPath]:
             block_lines = lines[block_start:i]
             # 块内可能有多个 Slack 段,按 Slack 行切分
             slack_indices = [
-                k for k, ln in enumerate(block_lines) if _SLACK_RE.search(ln)
+                k for k, ln in enumerate(block_lines) if _ANY_SLACK_RE.match(ln)
             ]
             for idx, start in enumerate(slack_indices):
                 end = slack_indices[idx + 1] if idx + 1 < len(slack_indices) else len(block_lines)
@@ -238,6 +241,12 @@ def parse_violating_paths(output: str) -> list[ViolatingPath]:
     return paths
 
 
+def _same_clock_wizard(a: str, b: str) -> bool:
+    """按 Clocking Wizard 的命名(``clk_out1_<实例名>``)判断是否来自同一个 MMCM/PLL。"""
+    names = [re.match(r"clk_out\d+_(.+)$", n) for n in (a, b)]
+    return all(names) and names[0].group(1) == names[1].group(1)
+
+
 def _is_skew_dominant(path: ViolatingPath) -> bool:
     """判断时钟偏斜是否为违例主因。
 
@@ -251,32 +260,46 @@ def _is_skew_dominant(path: ViolatingPath) -> bool:
     return path.type == "hold" or harmful >= max(path.logic_delay, path.route_delay)
 
 
-def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
+def analyze_path_pattern(path: ViolatingPath, stage: str = "unknown") -> tuple[str, str]:
     """嗅探违例路径的模式,返回 (pattern_tag, 中文修复建议)。
 
     模式(按优先级从高到低):
-    - CDC          跨时钟域 → 加同步器或 false_path
+    - CDC          跨时钟域 → 先确认两个时钟是否同源,异步的才加同步器和例外约束
     - IO_UNREGISTERED  起/止点是顶层端口 → 加 IOB 寄存器
     - CLOCK_SKEW   时钟偏斜是违例主因 → 查时钟关系/时钟缓冲/约束
+    - HOLD         保持时间违例 → 看偏斜和约束,重跑布线
     - HIGH_FANOUT  route 延迟 >= 3x logic 延迟 → max_fanout/物理约束
     - LONG_COMBO   levels > 15 或 logic >= 2x route → 切流水线寄存器
     - UNKNOWN      兜底
 
     规则按优先级排序:CDC 最优先(正确性问题),然后 IO(物理约束),
     再判断偏斜,最后是 fanout vs combo(走线 vs 组合)。
+    后两种只对 setup 有意义:hold 违例是路径太快,缩短路径只会更糟。
     偏斜排在 IO 之后:端口一侧没有时钟树,IO 路径的偏斜天然很大,不代表时钟有问题。
+
+    ``stage`` 是报告所处的设计阶段(如 ``post-route``),布线前的 hold 只是估算。
     """
+    hold = path.type == "hold"
     # 1. CDC - 跨时钟域
     if (
         path.start_clock and path.end_clock
         and path.start_clock != path.end_clock
     ):
         tag = "CDC"
+        related = (
+            "这两个时钟的名字像是同一个 MMCM/PLL 的输出,很可能同源。"
+            if _same_clock_wizard(path.start_clock, path.end_clock) else ""
+        )
         advice = (
-            f"跨时钟域路径({path.start_clock}→{path.end_clock})。"
-            f"建议在 {path.endpoint} 前加 2 级同步器(FF/FF),或对该路径设 "
-            f"`set_false_path -from [get_clocks {{{path.start_clock}}}] "
-            f"-to [get_clocks {{{path.end_clock}}}]`(若逻辑上允许异步)。"
+            f"跨时钟域路径({path.start_clock}→{path.end_clock})。{related}"
+            "先用 `report_clock_interaction` 确认两个时钟的关系。"
+            "同源(同一个 MMCM/PLL 输出,或互为分频)时,这是真实的违例,"
+            "不能设 `set_false_path`,"
+            + ("先看两个时钟之间的偏斜,再重跑 `route_design`。" if hold
+               else "要像普通路径一样加流水线,或改用时钟使能。") +
+            f"确实异步时,在 {path.endpoint} 前加 2 级同步器(多位数据用异步 FIFO 或握手),"
+            f"再设 `set_max_delay -datapath_only -from [get_clocks {{{path.start_clock}}}] "
+            f"-to [get_clocks {{{path.end_clock}}}] <源时钟周期>`。"
         )
         return (tag, advice)
 
@@ -287,6 +310,12 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
         port = path.startpoint if src_is_port else path.endpoint
         side, where = ("输入", "后") if src_is_port else ("输出", "前")
         tag = "IO_UNREGISTERED"
+        if hold:
+            return (tag, (
+                f"{side}端口 {port} 的保持时间违例。先核对 "
+                f"`set_{'input' if src_is_port else 'output'}_delay -min` 是否和外部器件手册一致,"
+                "命令里没有写 -min 或 -max 时,同一个值会同时用于建立和保持检查。"
+            ))
         advice = (
             f"{side}端口 {port} 未经 IOB 寄存器,IO 延迟直接算进数据路径。"
             f"建议在 {port} {where}紧挨着放一级寄存器(中间不要有组合逻辑),"
@@ -311,7 +340,30 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
         )
         return (tag, advice)
 
-    # 4. HIGH_FANOUT - route 延迟远大于 logic 延迟
+    # 4. HOLD - 数据到得太早。加寄存器、减扇出都是 setup 的办法
+    if hold:
+        inspect = (
+            f"`report_timing -from {{{path.startpoint}}} -to {{{path.endpoint}}} "
+            "-delay_type min -path_type full_clock_expanded`"
+        )
+        if stage in ("post-synth", "post-place"):
+            advice = (
+                "保持时间违例。现在还没有布线,这只是估算,布线器会自动修复保持时间,"
+                f"不用急着改。先完成布线;布线后仍有违例,再用 {inspect} 对比两端的时钟路径。"
+            )
+        else:
+            confirm = "" if stage == "post-route" else "先确认这是布线后的报告,布线前只是估算。"
+            advice = (
+                f"保持时间违例,数据到得太早,加流水线或降低时钟频率都不能解决。{confirm}"
+                f"用 {inspect} 对比两端的时钟路径,检查:"
+                f"时钟偏斜(本条 {path.clock_skew:+.3f} ns,两端是否走同一个全局时钟);"
+                "约束(派生时钟是否正确,setup 多周期约束有没有配套的 `-hold`)。"
+                "确认后重跑 `route_design`,布线器会自动修复保持时间;"
+                "仍不满足时再试 `phys_opt_design -hold_fix`。"
+            )
+        return ("HOLD", advice)
+
+    # 5. HIGH_FANOUT - route 延迟远大于 logic 延迟
     if path.logic_delay > 0 and path.route_delay >= 3 * path.logic_delay:
         tag = "HIGH_FANOUT"
         advice = (
@@ -322,7 +374,7 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
         )
         return (tag, advice)
 
-    # 5. LONG_COMBO - 逻辑层级过深或组合延迟占主导
+    # 6. LONG_COMBO - 逻辑层级过深或组合延迟占主导
     if path.levels > 15 or (path.route_delay > 0 and path.logic_delay >= 2 * path.route_delay):
         tag = "LONG_COMBO"
         advice = (
@@ -333,7 +385,7 @@ def analyze_path_pattern(path: ViolatingPath) -> tuple[str, str]:
         )
         return (tag, advice)
 
-    # 6. 兜底
+    # 7. 兜底
     tag = "UNKNOWN"
     advice = (
         f"未匹配到常见模式。可先用 `report_timing -from {{{path.startpoint}}} "
