@@ -361,8 +361,10 @@ def test_no_files():
     assert "没有自动检查" not in conclusion_note(report)
 
 
+@pytest.mark.parametrize("system", ["utf-8", "cp936", "cp1252"])  # 中文和英文 Windows
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "gbk"])
-def test_encodings(tmp_path, encoding):
+def test_encodings(tmp_path, monkeypatch, encoding, system):
+    monkeypatch.setattr("locale.getpreferredencoding", lambda *_: system)
     path = tmp_path / "tb.v"
     path.write_bytes(
         "module tb; // 测试\ninitial begin #1; if (q !== 1) $display(\"结果错误\"); end\nendmodule"

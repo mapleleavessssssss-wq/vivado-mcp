@@ -85,7 +85,9 @@ class TestbenchReport:
 def _decode(raw: bytes) -> str:
     """源文件可能是 UTF-8、系统编码或 GBK。都不对时用替换字符,只影响注释和字符串。"""
     system = locale.getpreferredencoding(False)
-    for encoding in ("utf-8-sig", system, "gbk"):
+    # 英文 Windows 的 cp1252 几乎什么字节都能解出来,放在 GBK 前面会把中文变成乱码
+    order = (system, "gbk") if "中".encode(system, "ignore") else ("gbk", system)
+    for encoding in ("utf-8-sig", *order):
         try:
             return raw.decode(encoding)
         except (UnicodeDecodeError, LookupError):
