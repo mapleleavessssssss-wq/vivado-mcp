@@ -14,6 +14,12 @@ from vivado_mcp.analysis import run_status
 from vivado_mcp.analysis.io_parser import parse_report_io
 from vivado_mcp.analysis.io_verifier import format_io_verification, verify_io_placement
 from vivado_mcp.analysis.sim_log_parser import format_sim_result, read_sim_log
+from vivado_mcp.analysis.testbench_check import (
+    check_mixed_files,
+    check_testbench,
+    conclusion_note,
+    format_testbench_report,
+)
 from vivado_mcp.analysis.verilog_compile_check import compile_check, format_compile_report
 from vivado_mcp.analysis.warning_parser import (
     BatStepResult,
@@ -57,6 +63,7 @@ from vivado_mcp.tcl_scripts import (
     LIST_PROJECT_XDC_FILES,
     QUERY_SIM_SOURCES,
     QUERY_TARGET_SIMULATOR,
+    QUERY_TESTBENCH_FILES,
     RUN_BAT_STEP,
     TAIL_RUNME_LOG,
     TAIL_SIM_LOGS,
@@ -289,7 +296,25 @@ async def _run_sim_bat_fallback(session, run_name: str, tail_n: int) -> str:
     return format_bat_steps_section(results, scripts_only_status, sim_dir)
 
 
-async def _summarize_simulation(sim_dir: str, logs: list, raw: str) -> tuple[str, bool]:
+async def _check_testbench(raw: str) -> tuple[str, str]:
+    """检查 testbench 源码,返回 (完整说明, 放进结论的一句话)。查不到文件列表时都为空。"""
+    found: dict[str, list[str]] = {"TOP": [], "TB": [], "INC": [], "DEF": []}
+    for m in re.finditer(r"^VMCP_SIM_(TOP|TB|INC|DEF):(.+)$", raw, re.M):
+        found[m[1]].append(m[2].strip())
+    if "VMCP_SIM_TOP:" not in raw:
+        return "", ""
+    try:
+        report = await asyncio.to_thread(
+            check_testbench, found["TB"], "".join(found["TOP"]), found["INC"], found["DEF"])
+        return format_testbench_report(report), conclusion_note(report)
+    except Exception:  # 自检是附加信息,出错不能影响日志诊断
+        logger.exception("testbench 自检失败")
+        return "", ""
+
+
+async def _summarize_simulation(
+    sim_dir: str, logs: list, raw: str, testbench: str = "",
+) -> tuple[str, bool]:
     """读最近一次仿真的整份日志,返回 (结果说明, 有没有错误)。日志读不了时说明为空。"""
     latest = sim_kind(sim_dir, logs[0].log_path)
     paths = [log.log_path for log in logs if sim_kind(sim_dir, log.log_path) == latest]
@@ -299,7 +324,8 @@ async def _summarize_simulation(sim_dir: str, logs: list, raw: str) -> tuple[str
         logger.warning("读不了完整的仿真日志,只看末尾: %s", e)
         return "", False
     m = re.search(r"^VMCP_SIM_SRC:(\d+)\|(.+)$", raw, re.M)
-    return format_sim_result(latest, results, (float(m[1]), m[2].strip()) if m else None)
+    newest = (float(m[1]), m[2].strip()) if m else None
+    return format_sim_result(latest, results, newest, testbench)
 
 
 async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
@@ -318,7 +344,8 @@ async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
     try:
         out = await session.execute(
             TAIL_SIM_LOGS.format(run_name=run_name, tail_n=tail_n)
-            + QUERY_SIM_SOURCES.format(run_name=run_name),
+            + QUERY_SIM_SOURCES.format(run_name=run_name)
+            + QUERY_TESTBENCH_FILES.format(run_name=run_name),
             timeout=30.0,
         )
     except Exception as e:
@@ -383,10 +410,13 @@ async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
 
     lines: list[str] = []
     has_errors = False
+    testbench, note = await _check_testbench(out.output)
     if not non_xsim:
-        summary, has_errors = await _summarize_simulation(sim_dir, logs, out.output)
+        summary, has_errors = await _summarize_simulation(sim_dir, logs, out.output, note)
         if summary:
             lines.extend([summary, ""])
+    if testbench:
+        lines.extend([testbench, ""])
     lines.append(f"=== 仿真诊断: {run_name} ===")
     lines.append(f"仿真目录: {sim_dir}")
     if non_xsim:
@@ -478,7 +508,9 @@ async def get_critical_warnings(
        (Vivado launch_simulation 的真错误位置,**不在** runme.log),扫非标
        关键词,自动暴露 xvlog 未找到等子进程错误。最近一次仿真会读完整份日志,
        开头给出结果:错误条数、第一个错误的时间和位置、有没有跑到 $finish。
-       没有错误不等于测试通过。
+       没有错误不等于测试通过,所以还会检查 testbench 源码:有没有自动检查、
+       有没有 $finish、有没有超时保护、有没有让仿真时间停住的循环(给出文件和行号)。
+       回答"仿真通过了吗"时,要把这两部分一起说明。
     3. 综合和实现:每次都把错误和严重警告存下来(工程目录的 ``.vmcp/``,不可写时存到
        ``~/.claude/vivado-mcp/``)。启用 ``compare_with_last=True`` 时和上一次运行对比,
        错误和严重警告分别报告消除/新增/仍存在的条目。详情没读全,或 run 没有完成
@@ -927,6 +959,10 @@ async def verilog_compile_check(
 
     未装任何工具时返回 SKIP 并附安装指引,不报错。
 
+    files 里有 testbench(顶层没有端口、带 initial)时,后面会附上 testbench 自检:
+    有没有自动检查、$finish、超时保护、会停住的循环。这一部分不需要 Vivado,也不需要
+    上面的工具,VHDL 也能查一部分。
+
     Args:
         files: Verilog / SystemVerilog 文件路径列表(.v / .sv)。
             .vhd/.vhdl 不支持,返回 SKIP 并附替代方案指引(check_syntax)。
@@ -938,5 +974,10 @@ async def verilog_compile_check(
     if tool not in ("auto", "iverilog", "verilator"):
         return f"[ERROR] 未知 tool '{tool}',应为 auto / iverilog / verilator"
 
-    report = compile_check(files, tool=tool, timeout=timeout)
-    return format_compile_report(report)
+    text = format_compile_report(compile_check(files, tool=tool, timeout=timeout))
+    try:
+        testbench = await asyncio.to_thread(check_mixed_files, files)
+    except Exception:  # 自检是附加信息,出错不能影响编译检查
+        logger.exception("testbench 自检失败")
+        testbench = ""
+    return f"{text}\n\n{testbench}" if testbench else text

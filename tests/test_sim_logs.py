@@ -161,3 +161,118 @@ async def test_other_simulators_get_no_result(project):
     project.write("behav/xsim/simulate.log", "Error: old\n")
     text = await project.diagnose()
     assert "仿真结果" not in text and "target_simulator=ModelSim" in text
+
+
+# ---- testbench 自检 ---- #
+
+_FILESETS = r"""
+rename get_property _get_property
+proc get_filesets {args} { return [lindex $args end] }
+proc get_files {args} {
+    set fs [lindex $args [expr {[lsearch $args -of_objects] + 1}]]
+    return [expr {$fs eq {sources_1} ? $::design : [concat $::design $::bench]}]
+}
+proc get_property {name obj} {
+    if {$name eq {TOP}} { return [expr {$obj eq {sources_1} ? {top} : $::sim_top}] }
+    if {$name eq {SOURCE_SET}} { return sources_1 }
+    return [_get_property $name $obj]
+}
+"""
+
+
+def _add_files(project, design=(), bench=(), top="tb"):
+    """files: (文件名, 内容)。时间比日志早,不会触发"日志是旧的"。"""
+    project.tcl.eval(_FILESETS)
+    for variable, files in (("design", design), ("bench", bench)):
+        paths = []
+        for name, text in files:
+            path = project.root / name
+            path.write_text(text, encoding="utf-8")
+            os.utime(path, (1_600_000_000,) * 2)
+            paths.append(path.as_posix())
+        project.tcl.setvar(variable, tuple(paths))
+    project.tcl.setvar("sim_top", top)
+
+
+_FINISHED = '$finish called at time : 1 us : File "C:/p/tb.v" Line 9\n'
+_DESIGN = ("top.v", "module top; always begin end\ninitial $error(\"x\"); endmodule")
+
+
+async def test_testbench_without_checks_changes_the_conclusion(project):
+    project.write("behav/xsim/simulate.log", _FINISHED)
+    _add_files(project, [_DESIGN], [
+        ("my tb.v", "module tb;\ninitial begin $monitor(q);\nwhile (!done) ;\n$finish; end\n"
+                    "endmodule\n")])
+    text = await project.diagnose()
+    assert "这不等于测试通过。testbench 里没有自动检查" in text
+    assert "[问题] my tb.v:3 while (!done)" in text
+    assert "top.v" not in text  # 不检查设计源码
+    order = [text.index(f"=== {title}") for title in ("仿真结果", "testbench 自检", "仿真诊断")]
+    assert order == sorted(order)
+
+
+async def test_testbench_with_checks_is_still_not_a_pass(project):
+    project.write("behav/xsim/simulate.log", _FINISHED)
+    _add_files(project, [_DESIGN], [
+        ("tb.sv", "module tb; initial begin #1 assert (q == 1); $finish; end endmodule")])
+    text = await project.diagnose()
+    assert "这不等于测试通过。testbench 里有 1 处自动检查" in text
+    assert "tb.sv:1 assert" in text
+
+
+async def test_testbench_kept_among_the_design_sources(project):
+    """testbench 放进了设计文件集:和仿真顶层同名的文件算 testbench。"""
+    project.write("behav/xsim/simulate.log", _FINISHED)
+    bench = ("tb.sv", "module tb; initial #1 $finish; endmodule")
+    _add_files(project, [_DESIGN, bench])
+    text = await project.diagnose()
+    assert "检查了: tb.sv(仿真顶层 tb)" in text and "top.v" not in text
+
+
+async def test_design_simulated_directly_is_not_checked(project):
+    project.write("behav/xsim/simulate.log", _FINISHED)
+    _add_files(project, [_DESIGN], top="top")
+    text = await project.diagnose()
+    assert "没有能检查的 testbench 文件" in text and "top.v" not in text
+    assert "没有自动检查" not in text
+
+
+async def test_log_errors_still_decide(project):
+    project.write("behav/xsim/simulate.log", "Error: bad\n" + _FINISHED)
+    _add_files(project, [], [("tb.sv", "module tb; initial #1 $finish; endmodule")])
+    assert "结论: 仿真有错误,没有通过" in await project.diagnose()
+
+
+async def test_self_check_failure_does_not_hide_the_log(project):
+    project.write("behav/xsim/simulate.log", "Error: bad\n")
+    _add_files(project, [], [("tb.sv", "module tb; endmodule")])
+    with patch.object(diagnostic_tools, "check_testbench", side_effect=RuntimeError):
+        text = await project.diagnose()
+    assert "Error: bad" in text and "testbench 自检" not in text
+
+
+async def test_include_dirs_and_defines_come_from_the_fileset(project):
+    project.write("behav/xsim/simulate.log", _FINISHED)
+    (project.root / "inc").mkdir()
+    (project.root / "inc" / "c.svh").write_text("`define CHK(a) assert (a)\n")
+    _add_files(project, [], [
+        ("tb.sv", 'module tb;\n`include "c.svh"\n`ifdef FAST\ninitial begin `CHK(q); end\n'
+                  "`endif\nendmodule")])
+    project.tcl.eval(
+        "rename get_property _get_property2\n"
+        "proc get_property {name obj} { switch $name {"
+        " include_dirs { return [list $::proj/inc] } verilog_define { return {FAST A=1} } }\n"
+        " return [_get_property2 $name $obj] }")
+    text = await project.diagnose()
+    assert "自动检查: 有 1 处" in text and "没有找到,里面的内容" not in text
+
+
+async def test_compile_check_works_without_vivado_or_compilers(tmp_path):
+    design, bench = tmp_path / "top.v", tmp_path / "tb.v"
+    design.write_text("module top(input clk); endmodule")
+    bench.write_text("module tb; top u(); initial #1 $finish; endmodule")
+    with patch("vivado_mcp.analysis.verilog_compile_check._detect_tool", return_value=("", "没装")):
+        text = await diagnostic_tools.verilog_compile_check([str(design), str(bench)])
+        assert "SKIP" in text and "检查了: tb.v" in text and "自动检查: 没有" in text
+        text = await diagnostic_tools.verilog_compile_check([str(design)])
+    assert "testbench 自检" not in text

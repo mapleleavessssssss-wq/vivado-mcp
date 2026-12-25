@@ -995,6 +995,42 @@ catch {{
 """
 
 
+# testbench 自检要看的文件。占位符 {run_name}。
+# 仿真文件集的 get_files 会带出设计源文件,去掉设计文件集里也有的才是 testbench。
+# 例外:testbench 也可能被放进设计文件集,文件名和仿真顶层同名、又不是设计顶层时算上。
+# 查不到就不输出,不影响诊断。
+# 输出:VMCP_SIM_TOP:<仿真顶层>、VMCP_SIM_TB:<路径>、
+#       VMCP_SIM_INC:<include 目录>、VMCP_SIM_DEF:<宏定义>
+QUERY_TESTBENCH_FILES = """\
+catch {{
+    set __fs [get_filesets {run_name}]
+    set __design [list]
+    set __design_top ""
+    set __top ""
+    catch {{ set __top [get_property TOP $__fs] }}
+    set __sets [list sources_1]
+    catch {{ lappend __sets [get_property SOURCE_SET $__fs] }}
+    foreach __set [lsort -unique $__sets] {{
+        if {{$__set eq "" || [llength [get_filesets -quiet $__set]] == 0}} {{ continue }}
+        foreach __f [get_files -quiet -of_objects [get_filesets $__set]] {{
+            lappend __design $__f
+        }}
+        catch {{ set __design_top [get_property TOP [get_filesets $__set]] }}
+    }}
+    puts "VMCP_SIM_TOP:$__top"
+    foreach __f [get_files -quiet -of_objects $__fs -filter {{IS_ENABLED}}] {{
+        if {{![regexp -nocase {{[.](v|vh|sv|svh|vhd|vhdl)$}} $__f]}} {{ continue }}
+        if {{[lsearch -exact $__design $__f] >= 0
+                && ($__top eq "" || $__top eq $__design_top
+                    || [file rootname [file tail $__f]] ne $__top)}} {{ continue }}
+        puts "VMCP_SIM_TB:$__f"
+    }}
+    catch {{ foreach __d [get_property include_dirs $__fs] {{ puts "VMCP_SIM_INC:$__d" }} }}
+    catch {{ foreach __d [get_property verilog_define $__fs] {{ puts "VMCP_SIM_DEF:$__d" }} }}
+}}
+"""
+
+
 # --------------------------------------------------------------------------- #
 #  -scripts_only fallback:launch_simulation 在生成 .bat **之后**、spawn 之前
 #  炸时,xsim/*.log 一个都不生成,TAIL_SIM_LOGS 完全拍空。本脚本:

@@ -156,6 +156,7 @@ def _without_duplicates(compiled: list[SimLogResult]) -> list[SimLogResult]:
 
 def format_sim_result(
     kind: str, results: list[SimLogResult], newest_source: tuple[float, str] | None = None,
+    testbench: str = "",
 ) -> tuple[str, bool]:
     """汇总同一次仿真的几份日志。
 
@@ -163,6 +164,7 @@ def format_sim_result(
         kind: 仿真类型,如 ``behav (行为仿真)``。
         results: 同一个 xsim 目录里各日志的结果。
         newest_source: 最近修改的源文件 (修改时间, 路径)。
+        testbench: 检查 testbench 源码得出的一句话,说明它有没有在检查结果。
 
     Returns:
         (文本, 有没有发现错误)。
@@ -207,5 +209,6 @@ def format_sim_result(
     if run.errors:
         out.append("结论: 仿真有错误,没有通过。先看第一个错误。")
     else:
-        out.append("结论: 没有发现错误,但这不等于测试通过。请确认 testbench 会检查结果并报错。")
+        note = testbench or "请确认 testbench 会检查结果并报错。"
+        out.append(f"结论: 没有发现错误,但这不等于测试通过。{note}")
     return "\n".join(out), bool(run.errors)
