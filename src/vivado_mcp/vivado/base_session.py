@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -63,6 +64,27 @@ class SessionState(str, Enum):
 
 class SessionBusyError(RuntimeError):
     """上一条命令还没返回,本次命令没有发送。会话仍然有效,稍后可以重试。"""
+
+
+# 仿真打印($display)不进 Tcl 返回值,只进 -log 文件。命令位置出现这些命令时附日志增量。
+# 后面必须跟空白、命令结束符或串尾,所以 run_tcl / launch_runs / get_runs 都不匹配。
+_SIM_COMMAND_RE = re.compile(
+    r"(?:^|[;\[{])\s*(?:run|launch_simulation|relaunch_sim)(?=[\s;\]}]|$)", re.M
+)
+
+
+def is_sim_command(tcl_command: str) -> bool:
+    return bool(_SIM_COMMAND_RE.search(tcl_command))
+
+
+def sim_hint(tcl_command: str) -> str:
+    """仿真命令一直不返回时,告诉调用方怎么查。其他命令返回空串。"""
+    if not is_sim_command(tcl_command):
+        return ""
+    return (
+        '\n仿真可能卡住了,也可能还在跑。用 get_run_progress(run_name="sim_1") 查看,'
+        "Vivado 正忙时也能用。"
+    )
 
 
 def closing_message(session_id: str) -> str:

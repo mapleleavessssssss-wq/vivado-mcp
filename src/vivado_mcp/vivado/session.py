@@ -23,6 +23,7 @@ from vivado_mcp.vivado.base_session import (
     SessionState,
     closing_message,
     kill_process_tree,
+    sim_hint,
     vivado_child_env,
 )
 from vivado_mcp.vivado.tcl_utils import (
@@ -71,6 +72,7 @@ class SubprocessSession(BaseSession):
         self._process: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
         self._closing = False
+        self._last_command = ""
         # 调用方超时后仍由该任务继续读取到本命令的 UUID sentinel。
         # 在任务完成前禁止发送下一条命令，避免迟到输出污染后续响应。
         self._inflight_task: asyncio.Task[TclResult] | None = None
@@ -312,8 +314,10 @@ class SubprocessSession(BaseSession):
                 raise SessionBusyError(
                     f"会话 '{self.session_id}' 的上一条命令仍在执行。"
                     "请稍后重试；不会向同一 Vivado 会话并发发送新命令。"
+                    + sim_hint(self._last_command)
                 )
 
+            self._last_command = tcl_command
             self._state = SessionState.BUSY
             task = asyncio.create_task(self._execute_impl(tcl_command))
             self._inflight_task = task
@@ -328,7 +332,7 @@ class SubprocessSession(BaseSession):
                 raise asyncio.TimeoutError(
                     f"命令执行超时（{timeout}s），Vivado 可能仍在执行。\n"
                     f"会话: {self.session_id}\n"
-                    f"命令: {tcl_command[:200]}"
+                    f"命令: {tcl_command[:200]}{sim_hint(tcl_command)}"
                 ) from None
             except Exception:
                 # 检查进程是否还活着

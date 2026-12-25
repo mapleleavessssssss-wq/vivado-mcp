@@ -45,7 +45,9 @@ from vivado_mcp.vivado.base_session import (
     SessionBusyError,
     SessionState,
     closing_message,
+    is_sim_command,
     kill_process_tree,
+    sim_hint,
     vivado_child_env,
 )
 from vivado_mcp.vivado.tcl_utils import (
@@ -92,11 +94,6 @@ _DIALOG_SETTLE_POLLS = 5  # 命令结束后,再确认几次发过 Esc 的窗口�
 _DIALOG_SETTLE_INTERVAL = 0.1
 _DIALOG_JOIN_TIMEOUT = 2.0  # 等巡检任务收尾的上限
 
-# 仿真打印($display)不进 Tcl 返回值,只进 -log 文件。命令位置出现这些命令时附日志增量。
-# 后面必须跟空白、命令结束符或串尾,所以 run_tcl / launch_runs / get_runs 都不匹配。
-_SIM_COMMAND_RE = re.compile(
-    r"(?:^|[;\[{])\s*(?:run|launch_simulation|relaunch_sim)(?=[\s;\]}]|$)", re.M
-)
 _SIM_LOG_MAX_CHARS = 8000
 
 _LAST_COMMAND_CHARS = 200
@@ -1192,6 +1189,7 @@ class GuiSession(BaseSession):
                 raise SessionBusyError(
                     f"会话 '{self.session_id}' 的上一条命令仍在执行。"
                     "请稍后重试；不会向同一 Vivado 会话并发发送新命令。"
+                    + sim_hint(self._last_command)
                     + self._dialog_note()
                     + self._take_dismissal_note(own=False)
                 )
@@ -1201,7 +1199,7 @@ class GuiSession(BaseSession):
             if self._closing:
                 raise RuntimeError(closing_message(self.session_id))
             self._late_dialog_note += self._take_dismissal_note(own=False)
-            is_sim = bool(_SIM_COMMAND_RE.search(tcl_command))
+            is_sim = is_sim_command(tcl_command)
             log_offset, offset_error = self._sim_log_offset() if is_sim else (None, "")
             self._last_command = tcl_command
 
@@ -1226,7 +1224,8 @@ class GuiSession(BaseSession):
                 if is_sim:
                     notes += await self._sim_log_note(log_offset, offset_error)
                 raise asyncio.TimeoutError(
-                    f"{phase}（{timeout}s）。命令: {tcl_command[:200]}{notes}"
+                    f"{phase}（{timeout}s）。命令: {tcl_command[:200]}"
+                    f"{sim_hint(tcl_command)}{notes}"
                 ) from None
             except (ConnectionError, asyncio.IncompleteReadError) as e:
                 # D4: 连接断开，标记为 DEAD，不自动重连

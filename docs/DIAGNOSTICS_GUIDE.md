@@ -72,6 +72,34 @@ get_cdc_report(report_file="D:/work/uart/reports/cdc.rpt", max_details=100)  # �
 
 因此 `verdict.signoff` 始终是 `false`，最后的结论需要人来确认。
 
+## 仿真一直不结束
+
+`run all` 一直不返回时，Vivado 不接受新的命令。下面的检查直接看系统里的进程，这时也能用：
+
+```python
+get_run_progress(run_name="sim_1")
+```
+
+它会列出本机正在运行的全部 XSim 仿真，隔 3 秒看两次，给出判断：
+
+| 判断 | 依据 | 常见原因 |
+|---|---|---|
+| 很可能卡住了 | 占着 CPU，波形和日志都没有新内容 | 循环里没有延时，也没有等待事件，仿真时间停在原地。也可能是没有录波形，又没有执行到 `$finish` |
+| 还在往前跑 | 波形或日志在增长 | testbench 没有 `$finish`，或者在等一个一直不来的信号。文件增长太快时，会估算多久写满硬盘 |
+| 已经停下 | 不占 CPU | 跑完了设定的时间，或者执行到了 `$finish`、`$stop`。这是正常的 |
+
+确定要结束时，用结果里的编号，只结束那一个：
+
+```python
+get_run_progress(run_name="sim_1", stop_sim="45684-e0ee5beb")
+```
+
+- AI 会先把情况告诉你，得到同意后才结束。不能撤销，已经录下的波形可能缺少最后一段。
+- Vivado 和其他仿真不受影响。卡住的 `run` 命令会停下，并显示 `Simulation engine not responding`，这是正常的。重新仿真前先运行 `close_sim`。
+- 仿真还在往前跑时，先在 Vivado 里点 Break（暂停）按钮，这样能保留波形。
+- 平时尽量用有限的时间，例如 `run 10us`，不用 `run all`。
+- 只支持 XSim，只能看到当前用户自己的仿真。
+
 ## 波形：在 VCD 里查找
 
 `query_waveform` 读取本地的 VCD 文件，不需要 Vivado。它不能读取 WDB 或 FST。

@@ -31,7 +31,7 @@
 |---|---|
 | `run_synthesis` | 运行综合。完成后自动打开结果并分析警告 |
 | `run_implementation` | 运行实现，即布局布线 |
-| `get_run_progress` | 查看进行到哪个阶段，以及日志的最后几行。日志超过 2 分钟没有更新时，会提示可能卡住了 |
+| `get_run_progress` | 查看进行到哪个阶段，以及日志的最后几行。日志超过 2 分钟没有更新时，会提示可能卡住了。`run_name="sim_1"` 时检查正在运行的仿真有没有卡住，见[仿真一直不结束](DIAGNOSTICS_GUIDE.md#仿真一直不结束) |
 | `generate_bitstream` | 生成比特流，并返回 `.bit` 文件的完整路径。实现没有完成或发现严重警告时默认停止，确认没有风险后可以用 `force=True` 继续。时序不满足或结果已过期时照常生成，但会在开头说明 |
 | `program_device` | 通过 JTAG 把比特流下载到 FPGA，掉电后会丢失。链上有多个器件时，选型号与比特流一致的 FPGA。会沿用 Hardware Manager 里已有的连接。比特流旁边有同名的 `.ltx` 时一起加载并列出 ILA，也可以用 `probes_file` 指定。之后用 `query_waveform` 抓波形 |
 

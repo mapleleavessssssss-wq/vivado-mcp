@@ -31,7 +31,7 @@ Power, DRC, clock and methodology reports have no dedicated tool. Use `run_tcl("
 |---|---|
 | `run_synthesis` | Runs synthesis, then opens the result and analyzes the warnings |
 | `run_implementation` | Runs implementation (place and route) |
-| `get_run_progress` | Shows the current phase and the last lines of the log. If the log hasn't changed for more than 2 minutes, it warns that the run may be stuck |
+| `get_run_progress` | Shows the current phase and the last lines of the log. If the log hasn't changed for more than 2 minutes, it warns that the run may be stuck. With `run_name="sim_1"`, it checks the running XSim simulations instead and says whether each one is advancing, probably stuck or already stopped. This works even while Vivado is busy. After you agree, `stop_sim="<id>"` ends that one simulation and leaves Vivado open |
 | `generate_bitstream` | Generates the bitstream and returns the full path of the `.bit` file. Stops by default if implementation has not finished or there are critical warnings. Use `force=True` to continue once you are sure it is safe. If timing is not met or the result is out of date, it still generates the bitstream and says so at the top |
 | `program_device` | Loads the bitstream into the FPGA over JTAG. The design is lost when the board is powered off. If the chain has several devices, it picks the FPGA that matches the bitstream. Existing Hardware Manager connections are reused. If a `.ltx` file with the same name sits next to the bitstream, it is loaded too and the ILAs are listed; `probes_file` selects a different one |
 

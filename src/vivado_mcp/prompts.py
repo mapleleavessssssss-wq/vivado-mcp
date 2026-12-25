@@ -231,9 +231,10 @@ if {[llength $w]} {
 **运行和脚本**
 1. task 里的 `$finish` 会弹出 2 个 `Unable to Open File` 窗口，`run` 要等窗口关闭才返回。把 `$finish` 放到 initial 或 always 里。MCP 启动的 Vivado 会自动关掉这些窗口并在结果里说明；用户自己打开的，要用户手动关闭。
 2. `$display` 的内容不在 Tcl 返回值里。MCP 启动的图形界面执行含 `run`、`launch_simulation`、`relaunch_sim` 的命令时，结果末尾会附上日志的新增内容。`source` 的脚本里执行 `run` 时不会附上，要到 `list_sessions` 给出的 `startup_log` 里看。
-3. `xsim -tclbatch` 的脚本最后必须写 `quit`，否则执行完不会退出。
-4. Vivado 2019.1 的 Tcl 是 8.5，没有 `lmap`，用 `foreach` 加 `lappend`。
-5. `create_bd_port` 没有 `-freq_hz`：`set p [create_bd_port -dir I -type clk clk]; set_property CONFIG.FREQ_HZ 100000000 $p`。
+3. `run all` 要等 testbench 执行 `$finish` 才返回，没有 `$finish` 就一直不结束。优先用有限时间，例如 `run 10us`。
+4. `xsim -tclbatch` 的脚本最后必须写 `quit`，否则执行完不会退出。
+5. Vivado 2019.1 的 Tcl 是 8.5，没有 `lmap`，用 `foreach` 加 `lappend`。
+6. `create_bd_port` 没有 `-freq_hz`：`set p [create_bd_port -dir I -type clk clk]; set_property CONFIG.FREQ_HZ 100000000 $p`。
 """
 
 
@@ -243,7 +244,7 @@ def simulation_bringup() -> str:
         title="仿真 Bring-up",
         applies="建立或修复 Vivado/XSim behavioral simulation，定位 compile、elaborate、runtime 或 testbench 失败。",
         not_for="用仿真结果替代 post-route timing/CDC signoff，或没有 testbench 预期行为的开放式跑波形。",
-        tools=("get_project_info", "verilog_compile_check", "get_critical_warnings", "query_waveform", "safe_tcl", "run_tcl", "set_wave_zoom", "set_wave_analog"),
+        tools=("get_project_info", "verilog_compile_check", "get_critical_warnings", "get_run_progress", "query_waveform", "safe_tcl", "run_tcl", "set_wave_zoom", "set_wave_analog"),
         prerequisites=(
             "已有 VCD 时直接离线 `query_waveform(file_path=...)` 列出信号，不要求会话；需要重跑时用 `get_project_info` 核对 sim top/fileset、语言/define/include 和目标 simulator。",
             "明确测试目标、时钟/复位、输入激励、最大仿真时间、PASS/FAIL assertion 或 scoreboard，以及允许的 warning。",
@@ -254,11 +255,11 @@ def simulation_bringup() -> str:
             "Vivado compile/elaborate：用 `run_tcl` 检查 sim fileset/top 和 compile order，再执行 `launch_simulation -simset sim_1 -mode behavioral`。按首个真实错误分类为 source/order/define、elaboration、模型/库或 testbench，不预设为 RTL bug。",
             "Finite run：成功展开后在目标 XSim 中依次 `open_vcd`、`log_vcd` 选择已核对信号、有限 `run`、`close_vcd`；路径和 scope 经 `safe_tcl` 参数传入。缺失过去的事件需要同激励重跑，不能从当前值补造历史；保留 assertion/scoreboard 和完成标志。",
             "Classify runtime：先用 `get_critical_warnings(run_name=\"sim_1\")` 看有几条错误、第一个错误的时间和位置、有没有跑到 `$finish`；没有错误不等于测试通过。再用 `query_waveform` 选择精确信号、start_time/end_time 和 max_events；时间为 VCD ticks，按 timescale 换算。通过 condition 的 equals/change/unknown/all_equals 查复位、X/Z 或握手；先读 initial_values，再读 events/matches。WDB/FST 不支持，截断或空 matches 均不能证明测试通过。",
-            "Stop/recover：卡住时只对当前 session 调用 `run_tcl(\"close_sim -force\")`，保留日志并记录最后仿真时间；不得结束机器上的全部 XSim 进程或影响其他工程。",
+            "Stop/recover：`run` 一直不返回时，Vivado 不接受新命令，`close_sim` 也发不出去。用 `get_run_progress(run_name=\"sim_1\")` 看它是在前进、卡住还是已经停下，把结果告诉用户；用户同意后才用 `stop_sim` 结束那一个，然后运行 `close_sim -force`。保留日志；不得结束机器上的全部 XSim 进程或影响其他工程。",
             "Re-measure：一次只修一类根因，重新 compile/elaborate 并运行同一 stimulus、seed 与时长；比较 assertion 数、完成标志、关键状态和仿真时间。",
         ),
         pass_condition="Vivado compile/elaboration 成功；仿真到达预定完成条件；必要 assertion/scoreboard 零失败，无 timeout、fatal 或未解释 X/Z。查询的 simulation_verdict=not_evaluated 不提供测试判定；只有 compile success 属于 FAIL/未完成。",
-        domain_safety="不得删除 assertion、改变 seed/输入或缩短运行窗口来躲避失败。`close_sim -force` 仅针对当前 Vivado session；若无法证明停止范围，先请求用户处理。",
+        domain_safety="不得删除 assertion、改变 seed/输入或缩短运行窗口来躲避失败。`close_sim -force` 仅针对当前 Vivado session，`stop_sim` 必须先经用户同意；若无法证明停止范围，先请求用户处理。",
     ) + _XSIM_NOTES
 
 

@@ -26,8 +26,8 @@ from vivado_mcp.tcl_scripts import LAUNCH_SCRIPTS_AND_GLOB
 from vivado_mcp.tools import diagnostic_tools, session_tools, tcl_tools
 from vivado_mcp.vivado import gui_session, win32_dialogs
 from vivado_mcp.vivado import session_manager as sm_module
+from vivado_mcp.vivado.base_session import is_sim_command
 from vivado_mcp.vivado.gui_session import (
-    _SIM_COMMAND_RE,
     GuiSession,
     _read_log_delta,
     format_death_report,
@@ -1019,7 +1019,7 @@ class TestStatusBlockingDialogs:
     ],
 )
 def test_sim_regex_matches(command):
-    assert _SIM_COMMAND_RE.search(command)
+    assert is_sim_command(command)
 
 
 @pytest.mark.parametrize(
@@ -1042,7 +1042,7 @@ def test_sim_regex_matches(command):
     ],
 )
 def test_sim_regex_does_not_match(command):
-    assert not _SIM_COMMAND_RE.search(command)
+    assert not is_sim_command(command)
 
 
 def _appends_log(h, text: bytes, output: str = "RAW"):
@@ -1201,7 +1201,7 @@ class TestSimLog:
             h, b"INFO: [SIM-utils-54] Inspecting design source files\n", raw
         )
         script = LAUNCH_SCRIPTS_AND_GLOB.format(run_name="sim_1")
-        assert _SIM_COMMAND_RE.search(script), "内部脚本确实会匹配"
+        assert is_sim_command(script), "内部脚本确实会匹配"
 
         result = await h.sess.execute(script, timeout=2.0)
 

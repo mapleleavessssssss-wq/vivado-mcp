@@ -5,6 +5,7 @@
 请直接用 ``run_tcl("report_xxx -return_string")``，无需包装。
 """
 
+import asyncio
 import json
 import logging
 import re
@@ -22,6 +23,7 @@ from vivado_mcp.analysis.run_compare import (
     parse_impl_runs,
 )
 from vivado_mcp.analysis.run_progress_parser import format_run_progress, parse_run_progress
+from vivado_mcp.analysis.sim_progress import format_ended, format_sims, sample_sims
 from vivado_mcp.analysis.suggestion_engine import format_suggestion, suggest_next
 from vivado_mcp.analysis.timing_evidence import (
     CW_BLOCK_COUNT,
@@ -61,6 +63,7 @@ from vivado_mcp.tcl_scripts import (
     query_check_reports,
     query_run_stale,
 )
+from vivado_mcp.vivado import sim_process
 from vivado_mcp.vivado.tcl_utils import validate_identifier
 
 logger = logging.getLogger(__name__)
@@ -449,14 +452,34 @@ async def get_project_info(
         return f"[ERROR] 获取工程信息失败: {e}"
 
 
+async def _check_sims(stop_sim: str) -> str:
+    """检查正在运行的仿真,或结束其中一个。直接看系统进程,不经过 Vivado。"""
+    if not sim_process.SUPPORTED:
+        return "[ERROR] 检查正在运行的仿真只支持 Windows 和 Linux。"
+    try:
+        if not stop_sim:
+            return format_sims(await sample_sims())
+        ended = await asyncio.to_thread(sim_process.end_sim, stop_sim)
+    except OSError as e:
+        action = "结束仿真" if stop_sim else "读取正在运行的仿真"
+        return f"[ERROR] {action}失败: {e}"
+    if ended is None:
+        return (
+            f"[ERROR] 没有编号为 {stop_sim} 的仿真,没有结束任何程序。它可能已经自己结束了。"
+            '请用 get_run_progress(run_name="sim_1") 重新查看。'
+        )
+    return format_ended(ended)
+
+
 @mcp.tool()
 async def get_run_progress(
     run_name: str = "impl_1",
     tail_lines: int = 30,
+    stop_sim: str = "",
     session_id: str = "default",
     ctx: Context = None,
 ) -> str:
-    """查看 run 的运行进度(适合长任务等待时看"走到哪一步")。
+    """查看 run 的运行进度(适合长任务等待时看"走到哪一步"),或检查仿真有没有卡住。
 
     综合或实现常跑 10-30 分钟,这个工具让你不用开 GUI 就能看到:
     - 当前状态(running / complete / error)与 PROGRESS 百分比
@@ -464,9 +487,14 @@ async def get_run_progress(
     - 日志尾部 N 行(含最新 WARNING / CRITICAL WARNING 原文)
     - 日志最后更新时间(判断 Vivado 是否还在活跃)
 
+    仿真一直不结束时传 ``run_name="sim_1"``:列出本机正在运行的全部 XSim 仿真,说明每个是在前进、
+    很可能卡住,还是已经停下。这时 Vivado 正忙也能用,不需要会话。
+
     Args:
-        run_name: run 名称(如 "synth_1" / "impl_1"),默认 "impl_1"。
-        tail_lines: 日志尾部要读多少行,默认 30。
+        run_name: run 名称(如 "synth_1" / "impl_1"),默认 "impl_1"。以 "sim_" 开头时检查仿真。
+        tail_lines: 日志尾部要读多少行,默认 30。检查仿真时不用。
+        stop_sim: 要强制结束的仿真编号,来自检查仿真的结果。只结束这一个,不能撤销。
+            必须先把检查结果告诉用户,得到同意后才能传。
         session_id: 目标会话 ID。
     """
     try:
@@ -476,6 +504,9 @@ async def get_run_progress(
 
     if tail_lines < 0 or tail_lines > 500:
         return "[ERROR] tail_lines 必须在 0~500 之间"
+
+    if stop_sim or run_name.startswith("sim_"):
+        return await _check_sims(stop_sim.strip())
 
     session = _require_session(ctx, session_id)
     if not session:
