@@ -486,3 +486,12 @@ def test_mixed_files_ignore_the_design(tmp_path):
     text = check_mixed_files([str(design), str(tb)])
     assert "检查了: tb.v(仿真顶层 tb)" in text and "top.v" not in text
     assert check_mixed_files([str(design)]) == ""
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r\r\n", "\r"])
+def test_line_numbers_do_not_depend_on_line_endings(tmp_path, newline):
+    """文件被错误转换过时换行是 \\r\\r\\n,以前行号会翻倍。"""
+    path = tmp_path / "tb.v"
+    lines = ["module tb;", "reg a = 0;", "initial forever a = ~a;", "endmodule", ""]
+    path.write_bytes(newline.join(lines).encode())
+    assert [h.line for h in check_testbench([str(path)], "tb").stuck] == [3]

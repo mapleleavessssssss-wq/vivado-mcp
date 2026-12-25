@@ -133,6 +133,19 @@ async def test_result_uses_the_whole_log(project):
     assert "结束: $finish, 1 us" in text and "没有找到错误" not in text
 
 
+async def test_simulation_that_was_ended_is_not_reported_as_clean(project):
+    """2019.1 实测:结束卡住的仿真后,日志里没有 Error 行,以前说"没有发现错误"。"""
+    project.write(
+        "behav/xsim/simulate.log",
+        "start dut test\nCommand failed: Simulator command interrupted.\n\n"
+        "Simulation engine not responding\nThe simulator has terminated in an unexpected manner."
+        "  Please review the simulation log (xsim.log) for details.\n")
+    result = (await project.diagnose()).split("=== 仿真诊断")[0]
+    assert "结束: 仿真程序中途退出了(日志第 4 行)" in result
+    assert "结论: 仿真没有跑完,这次的结果不能用。" in result
+    assert "自己打印的结果" not in result
+
+
 async def test_result_only_covers_the_latest_simulation(project):
     project.write("behav/xsim/simulate.log", "Error: old\n", mtime=1_600_000_000)
     project.write("synth/func/xsim/simulate.log", "ok\n")

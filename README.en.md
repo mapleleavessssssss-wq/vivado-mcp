@@ -35,8 +35,9 @@ Once it is set up, ask for what you need in Claude Code or Codex, in plain langu
 | Timing doesn't meet. What should I change? | Lists the worst paths, works out whether the cause is clock skew, high fanout, a clock domain crossing, too much logic or unregistered I/O, and gives you the matching Tcl commands |
 | Did this change improve timing? | Compares setup, hold and pulse width with a result you saved earlier |
 | I ran several implementation strategies. Which is best? | Compares the timing, unrouted nets and run time of the finished implementation runs in the project, and says which is best and whether it meets timing. Runs with different synthesis results, constraints or parts are compared separately. Nothing is rerun |
+| How are utilization, power and congestion? | Checks utilization, power, chip temperature and routing congestion in one go. Gives the conclusion first, then lists the largest modules |
 | Is it safe to program the board? | Checks routing, timing, critical warnings, and the DRC and methodology reports from after routing, then answers ready, risky or blocked |
-| Did the simulation report any errors? | Reads the logs of the latest simulation, lists how many errors there were, when and where, and says whether it reached `$finish` |
+| Did the simulation report any errors? | Reads the logs of the latest simulation, lists how many errors there were, when and where, and says whether it reached `$finish`. It also checks whether the testbench really verifies the results, so that "no errors" isn't mistaken for a pass |
 | The simulation never ends. Is it stuck? | Checks whether it is advancing, stuck or already stopped, and explains the likely cause. If you agree, it ends only that simulation and leaves Vivado open |
 | Program the board. I want to capture with the ILA | Programs the bitstream, loads the probe file (`.ltx`) with it and lists the ILAs. If you don't name a probe file, it uses the one with the same name as the bitstream, or the only one in the same directory |
 | Capture a waveform when err goes high | Sets the trigger on the board's ILA, waits for it, reads the data back, saves it as a VCD file and analyzes what changed around the trigger. If it never triggers, it explains the likely causes |
@@ -185,7 +186,7 @@ The dedicated tools change the following:
 | Programming the board | Only the FPGA is written. The design is lost at power-off, and flash memory isn't touched |
 | Closing a session | Only a Vivado started by the assistant is closed. One that you opened yourself stays open |
 
-**Your data:** vivado-mcp collects no usage data and only talks to Vivado on your computer. The one time it goes online is at startup, when it asks GitHub for the latest version number. It sends nothing about your projects, version or system. To stay offline, set the environment variable `VIVADO_MCP_UPDATE_CHECK` to `0`. Separately, everything the tools return (logs, reports, paths, code excerpts) goes to your AI assistant, which sends it to the model service behind it. If a project is confidential, first check that the AI service you use is acceptable.
+**Your data:** vivado-mcp collects no usage data and only talks to Vivado on your computer. It goes online only to ask GitHub for the latest version number, at startup and when you run `doctor`. It sends nothing about your projects, version or system. To stay offline, set the environment variable `VIVADO_MCP_UPDATE_CHECK` to `0`. Separately, everything the tools return (logs, reports, paths, code excerpts) goes to your AI assistant, which sends it to the model service behind it. If a project is confidential, first check that the AI service you use is acceptable.
 
 **Shared computers:** while the Vivado GUI is open, it listens on local port 9999 without a password. Other computers can't connect, but other users on the same machine can, and they can run commands as you. On a shared server, use `tcl` mode and run `vivado-mcp uninstall`.
 

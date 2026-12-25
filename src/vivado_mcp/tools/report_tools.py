@@ -387,9 +387,9 @@ async def check_bitstream_readiness(
 @mcp.tool()
 async def get_utilization_report(
     detail: bool = False,
+    health: bool = False,
     session_id: str = "default",
     ctx: Context = None,
-    health: bool = False,
 ) -> str:
     """获取资源占用摘要(LUT/FF/BRAM/DSP/IO);health=True 时一次查完资源、功耗、温度和拥塞。
 
@@ -406,9 +406,9 @@ async def get_utilization_report(
     Args:
         detail: True 时末尾附加 Block RAM 明细段(RAMB36/FIFO* / RAMB36E1 only /
             RAMB18 的 used/available)。默认 False,输出与原有格式一致。
-        session_id: 目标会话 ID。
         health: True 时另外运行 report_power、report_design_analysis -congestion 和
             层次资源报告,大设计可能要几分钟。没有读出来的项目会写明。默认 False。
+        session_id: 目标会话 ID。
     """
     session = _require_session(ctx, session_id)
     if not session:
@@ -453,8 +453,8 @@ async def _design_health(session, detail: bool) -> str:
         return ""
 
     util = await run("util", "report_utilization -return_string", 60.0)
-    # 没有打开设计时每份报告都是同一个错误,不必再试
-    if "no open design" in h.errors.get("util", "").lower():
+    # 没有打开工程或设计时每份报告都是同一个错误,不必再试
+    if re.search("no open (design|project)", h.errors.get("util", ""), re.I):
         return (
             f"[ERROR] 没有打开的设计，资源、功耗和拥塞都查不到。\n{h.errors['util']}\n\n"
             "提示: 请先打开综合或实现后的设计，例如 run_tcl('open_run impl_1')。"

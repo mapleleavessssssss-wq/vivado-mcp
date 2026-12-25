@@ -15,7 +15,7 @@
 | `run_tcl` | 执行任意 Vivado Tcl 命令。没有专门工具的操作都用它 |
 | `safe_tcl` | 执行带参数的 Tcl 模板，自动转义参数。路径里有空格、中文或 `$` 时用它 |
 
-功耗、DRC、时钟、方法学等报告没有专门的工具，用 `run_tcl("report_power -return_string")` 这样的写法即可。
+DRC、时钟、方法学等报告没有专门的工具，用 `run_tcl("report_drc -return_string")` 这样的写法即可。
 
 ### 管理会话
 
@@ -52,7 +52,7 @@
 | `verify_io_placement_tool` | 对比 XDC 约束与实际的引脚分配。GT 引脚不一致时标为 `CRITICAL`。`-dict` 和传统写法都支持。引脚来自变量或循环的行没有核对，会列出行号 |
 | `xdc_lint` | 检查 XDC：引脚冲突、缺少电平标准、端口重复约束、时钟缺少周期、行尾注释缺分号，以及多个文件之间的冲突。引脚来自变量或循环、无法静态判断的行会列为没有检查，不会判为通过。不需要 Vivado |
 | `xdc_auto_fix` | 补上缺失的电平标准和时钟周期。默认只预览，加上 `dry_run=False` 才会写入，写入前会把原文件存为 `.bak`。用 `board` 指定板卡，支持 basys3、nexys-a7、arty-a7、zybo 和 kc705：kc705 的电平补 LVCMOS25，其他补 LVCMOS33；没有指定板卡时电平按 LVCMOS33 补，时钟周期不补。时钟周期只补接在板载时钟引脚上的时钟。补完请对照原理图核对。其他时钟的周期、引脚冲突和差分对的电平标准需要你自己处理 |
-| `verilog_compile_check` | 用 iverilog 或 verilator 检查语法和端口连接，通常比完整综合快得多。没有安装这些工具时会给出安装方法 |
+| `verilog_compile_check` | 用 iverilog 或 verilator 检查语法和端口连接，通常比完整综合快得多。没有安装这些工具时会给出安装方法。文件里有 testbench 时，还会检查它有没有真的在验证结果，这部分不需要安装工具 |
 
 ### 分析报告
 
@@ -60,7 +60,7 @@
 |---|---|
 | `get_timing_report` | 分析建立时间、保持时间、脉冲宽度和违例路径，并标明设计处于哪个阶段。`report_file` 用来读取现成的报告，`baseline_file` 用来和之前的结果比较，`compare_runs=True` 对比工程里的多个实现 run，指出哪个最好。数据不全时不会判为通过 |
 | `get_cdc_report` | 按规则和时钟对统计跨时钟域检查结果，保留已豁免的条目。可以查询当前设计，也可以读取现成的报告。它不修改约束，也不能代替完整的 CDC 签核 |
-| `get_utilization_report` | 统计 LUT、FF、BRAM、DSP 和 IO 的占用率。70% 到 90% 标为 `WARN`，超过 90% 标为 `CRITICAL` |
+| `get_utilization_report` | 统计 LUT、FF、BRAM、DSP 和 IO 的占用率。70% 到 90% 标为 `WARN`，超过 90% 标为 `CRITICAL`。加上 `health=True` 会一次查完资源、功耗、芯片温度和布线拥塞，先给结论，再列出最占资源的模块，大设计可能要几分钟 |
 | `get_io_report` | 以 JSON 列出每个端口的引脚、方向、电平标准和 Bank，并区分 GT 和普通 IO |
 
 ### IP

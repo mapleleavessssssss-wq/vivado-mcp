@@ -173,7 +173,8 @@ def _verdict(sample: SimSample) -> list[str]:
         out = [
             "判断: 很可能卡住了。它占着 CPU,但波形和日志都没有新内容。可能的原因:",
             "  1. 时间停在原地:某个 always、forever 或 while 循环里没有延时(#),"
-            "也没有等待事件(@、wait)。先检查最近改过的循环。",
+            "也没有等待事件(@、wait)。把 testbench 文件交给 verilog_compile_check,"
+            "通常能直接指出是哪一行,不需要等 Vivado 空出来。",
             "  2. 时间其实在走,只是没有录波形也没有打印:执行了 run all,"
             "而 testbench 一直没有执行到 $finish。",
             "  3. 刚刚启动,或者新内容还在缓冲区里,没有写进文件(工程在网络盘上时更明显)。"

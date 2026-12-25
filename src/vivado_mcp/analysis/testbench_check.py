@@ -137,6 +137,11 @@ _TOKEN = re.compile(
 _DEFINE_NAME = re.compile(r"`define\s+(\w+)")
 
 
+def _unix_lines(text: str) -> str:
+    """统一换行。\\r\\r\\n 是文件被错误转换过的结果,只算一行,否则行号会翻倍。"""
+    return re.sub(r"\r+\n|\r", "\n", text)
+
+
 def _strip_comments(text: str) -> str:
     """去掉注释,保留字符串和换行,行号不变。"""
 
@@ -147,7 +152,7 @@ def _strip_comments(text: str) -> str:
         # 多行宏里 "// 说明 \" 结尾的反斜杠仍然表示下一行属于这个宏
         return " " + "\n" * s.count("\n") + ("\\" if s.startswith("//") and s[-1] == "\\" else "")
 
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = _unix_lines(text)
     return _STRING_OR_COMMENT_RE.sub(blank, text)
 
 
@@ -1125,7 +1130,7 @@ class _VhdlSource:
 
     def __init__(self, path: str, text: str):
         self.path = path
-        self.raw = text.replace("\r\n", "\n").replace("\r", "\n")
+        self.raw = _unix_lines(text)
         self.text = _VHDL_SPLIT.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), self.raw)
         self.words = {w.lower() for w in re.findall(r"\w+", self.text)}
         self.units = set(_VHDL_UNIT.findall(self.text))

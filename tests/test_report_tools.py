@@ -417,9 +417,13 @@ class TestGetUtilizationReportHealth:
         assert "拥塞没有读全，不能算作没有问题" in out
 
     @pytest.mark.asyncio
-    async def test_no_open_design(self):
-        message = ("ERROR: [Common 17-53] User Exception: No open design. Please open an "
-                   "elaborated, synthesized or implemented design before executing this command.")
+    @pytest.mark.parametrize("message", [
+        "ERROR: [Common 17-53] User Exception: No open design. Please open an "
+        "elaborated, synthesized or implemented design before executing this command.",
+        "ERROR: [Common 17-53] User Exception: No open project. Please create or open "
+        "a project before executing this command.",  # 2019.1 实测
+    ])
+    async def test_no_open_design(self, message):
         out, asked = await self._run(util=_make_tcl_result(message, 1))
         assert out.startswith("[ERROR] 没有打开的设计")
         assert "open_run impl_1" in out

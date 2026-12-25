@@ -33,6 +33,10 @@ _FINISH = re.compile(
     re.I,
 )
 _SELF_REPORT = re.compile(r"\b(?:pass(?:ed)?|fail(?:ed|ure)?)\b", re.I)
+# 仿真程序自己退出或被结束时,Vivado 写在日志里的话(2019.1 实测)
+_ENGINE_LOST = re.compile(
+    r"^(?:Simulation engine not responding|The simulator has terminated in an unexpected manner)"
+)
 # 错误正文可能换行,Time: 行最多往后找这么多行
 _CONTEXT_LINES = 3
 
@@ -59,6 +63,7 @@ class SimLogResult:
     messages: list[SimMessage] = field(default_factory=list)
     finish: str = ""
     self_reported: list[tuple[int, str]] = field(default_factory=list)
+    engine_lost: int = 0  # 仿真程序中途退出的行号,0 表示没有
 
     @property
     def errors(self) -> int:
@@ -91,6 +96,10 @@ def parse_sim_log(lines: Iterable[str]) -> SimLogResult:
         if m := _FINISH.match(line):
             place = f", {m[3]} 第 {m[4]} 行" if m[3] else ""
             result.finish = f"${m[1].lower()}, {m[2]}{place}"
+        elif _ENGINE_LOST.match(line):
+            result.engine_lost = result.engine_lost or number
+        elif line.startswith("Command failed:"):  # Vivado 的提示,不是 testbench 打印的
+            continue
         elif _SELF_REPORT.search(line):
             result.self_reported = [*result.self_reported, (number, line.strip()[:200])][-3:]
     return result
@@ -200,14 +209,20 @@ def format_sim_result(
 
     run = simulated[0]
     out += _errors("运行", simulated)
-    out.append(f"结束: {run.finish}" if run.finish else
-               "结束: 没有看到 $finish 或 $stop。可能只运行了设定的时间(默认 1000ns)就停下,"
-               "testbench 没有跑完。")
+    if run.engine_lost:
+        out.append(f"结束: 仿真程序中途退出了(日志第 {run.engine_lost} 行),没有正常结束。"
+                   "可能是被手动结束的,也可能是它自己崩溃了。")
+    else:
+        out.append(f"结束: {run.finish}" if run.finish else
+                   "结束: 没有看到 $finish 或 $stop。可能只运行了设定的时间(默认 1000ns)就停下,"
+                   "testbench 没有跑完。")
     if run.self_reported:
         out.append("testbench 自己打印的结果(只供参考,不用来下结论):")
         out.extend(f"  第 {n} 行: {text}" for n, text in run.self_reported)
     if run.errors:
         out.append("结论: 仿真有错误,没有通过。先看第一个错误。")
+    elif run.engine_lost:
+        out.append("结论: 仿真没有跑完,这次的结果不能用。")
     else:
         note = testbench or "请确认 testbench 会检查结果并报错。"
         out.append(f"结论: 没有发现错误,但这不等于测试通过。{note}")

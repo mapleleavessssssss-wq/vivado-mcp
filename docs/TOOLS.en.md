@@ -15,7 +15,7 @@ You don't need to remember these names. Say what you want to do and the assistan
 | `run_tcl` | Runs any Vivado Tcl command. Used for everything that has no dedicated tool |
 | `safe_tcl` | Runs a Tcl template with parameters and escapes them for you. Use it when a path contains spaces, non-ASCII characters or `$` |
 
-Power, DRC, clock and methodology reports have no dedicated tool. Use `run_tcl("report_power -return_string")` and similar commands.
+DRC, clock and methodology reports have no dedicated tool. Use `run_tcl("report_drc -return_string")` and similar commands.
 
 ### Manage sessions
 
@@ -52,7 +52,7 @@ Power, DRC, clock and methodology reports have no dedicated tool. Use `run_tcl("
 | `verify_io_placement_tool` | Compares the XDC constraints with the actual pin assignment. Mismatched GT pins are marked `CRITICAL`. Supports both `-dict` and the traditional syntax. Lines whose pins come from variables or loops are not compared, and their line numbers are listed |
 | `xdc_lint` | Checks XDC files for pin conflicts, missing I/O standards, ports constrained twice, clocks without a period, trailing comments without a semicolon, and conflicts between files. Lines that cannot be read statically, such as pins set from variables or loops, are listed as not checked, and the file is not reported as a pass. Vivado is not needed |
 | `xdc_auto_fix` | Fills in missing I/O standards and clock periods. It only shows a preview unless you pass `dry_run=False`, and the original file is saved as `.bak` before writing. Name the board with `board`: basys3, nexys-a7, arty-a7, zybo or kc705. I/O standards are filled in as LVCMOS25 for kc705 and LVCMOS33 for the others. Without a board, LVCMOS33 is used and clock periods are not filled in. Only the clock on the board's own clock pin gets a period. Check the result against your schematic. Other clock periods, pin conflicts and the I/O standards of differential pairs are left for you to resolve |
-| `verilog_compile_check` | Checks syntax and port connections with iverilog or verilator, usually much faster than a full synthesis. If neither is installed, it tells you how to install them |
+| `verilog_compile_check` | Checks syntax and port connections with iverilog or verilator, usually much faster than a full synthesis. If neither is installed, it tells you how to install them. If the files include a testbench, it also checks whether the testbench really verifies the results, which needs no extra tools |
 
 ### Analyze reports
 
@@ -60,7 +60,7 @@ Power, DRC, clock and methodology reports have no dedicated tool. Use `run_tcl("
 |---|---|
 | `get_timing_report` | Analyzes setup, hold, pulse width and failing paths, and states which design stage the numbers come from. `report_file` reads an existing report, `baseline_file` compares with an earlier result, and `compare_runs=True` compares all implementation runs in the project and says which one is best. Incomplete data is never treated as a pass |
 | `get_cdc_report` | Counts clock domain crossing findings by rule and by clock pair, and keeps waived entries visible. Works on the current design or on an existing report. It doesn't change constraints and doesn't replace a full CDC sign-off |
-| `get_utilization_report` | Reports LUT, FF, BRAM, DSP and I/O usage. 70% to 90% is marked `WARN`, and above 90% is marked `CRITICAL` |
+| `get_utilization_report` | Reports LUT, FF, BRAM, DSP and I/O usage. 70% to 90% is marked `WARN`, and above 90% is marked `CRITICAL`. With `health=True` it checks utilization, power, chip temperature and routing congestion in one go, gives the conclusion first and lists the largest modules. This can take a few minutes on a large design |
 | `get_io_report` | Lists the pin, direction, I/O standard and bank of every port as JSON, and tells GT pins from ordinary I/O |
 
 ### IP

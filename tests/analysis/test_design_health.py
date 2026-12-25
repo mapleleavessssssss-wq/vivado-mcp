@@ -166,6 +166,20 @@ def test_congestion_reads_both_tables():
     assert c.worst.cells == "core_top/crc_top9(59%)"
 
 
+def test_no_congestion_in_a_real_report():
+    """2019.1 布线后的真实报告:两张表只有表头,布线那张后面有一句说明。"""
+    c = parse_congestion(
+        "1. Placer Final Level Congestion Reporting\n---\n"
+        "+---+\n| Direction | Level | Congestion | Window | Cell Names |\n+---+\n+---+\n\n"
+        "2. Initial Estimated Router Congestion Reporting\n---\n"
+        "+---+\n| Direction | Type | Level | Percentage Tiles | Window | Cell Names |\n+---+\n"
+        "* No effective congestion windows are found above level 5\n\n"
+        "3. SLR Net Crossing Reporting\n---\n"
+        "| Cell Names | Number of Nets crossing SLR |\n* The current part is not an SSI device\n")
+    assert c.tables == ["布局", "布线"] and not c.windows and not c.parse_error
+    assert c.note == "No effective congestion windows are found above level 5"
+
+
 def test_congestion_older_titles_and_extra_columns():
     text = (CONGESTION.replace("Placer Final Level Congestion Reporting",
                                "Placed Maximum Level Congestion Reporting")
