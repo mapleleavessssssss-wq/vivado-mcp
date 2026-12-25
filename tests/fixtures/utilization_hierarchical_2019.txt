@@ -1,0 +1,38 @@
+Copyright 1986-2019 Xilinx, Inc. All Rights Reserved.
+------------------------------------------------------------------------------------
+| Tool Version : Vivado v.2019.2 (lin64) Build 2708876 Wed Nov  6 21:39:14 MST 2019
+| Date         : Sun Dec 29 21:04:14 2019
+| Host         : build-host
+| Command      : report_utilization -hierarchical
+| Design       : top_level
+| Device       : 7a35tcpg236-1
+| Design State : Routed
+------------------------------------------------------------------------------------
+
+Utilization Design Information
+
+Table of Contents
+-----------------
+1. Utilization by Hierarchy
+
+1. Utilization by Hierarchy
+---------------------------
+
++-----------------------+-----------------+------------+------------+---------+------+-----+--------+--------+--------------+
+|        Instance       |      Module     | Total LUTs | Logic LUTs | LUTRAMs | SRLs | FFs | RAMB36 | RAMB18 | DSP48 Blocks |
++-----------------------+-----------------+------------+------------+---------+------+-----+--------+--------+--------------+
+| top_level             |           (top) |        813 |        740 |      72 |    1 |  65 |      2 |      0 |            0 |
+|   (top_level)         |           (top) |          1 |          0 |       0 |    1 |   1 |      0 |      0 |            0 |
+|   i_program_memory    |  program_memory |          4 |          4 |       0 |    0 |   0 |      1 |      0 |            0 |
+|   i_ram               |             ram |         56 |         56 |       0 |    0 |  33 |      1 |      0 |            0 |
+|   i_riscv_cpu         |       riscv_cpu |        752 |        680 |      72 |    0 |  31 |      0 |      0 |            0 |
+|     (i_riscv_cpu)     |       riscv_cpu |         32 |         32 |       0 |    0 |   0 |      0 |      0 |            0 |
+|     i_branch_test     |     branch_test |         29 |         29 |       0 |    0 |   0 |      0 |      0 |            0 |
+|     i_program_counter | program_counter |        185 |        185 |       0 |    0 |  31 |      0 |      0 |            0 |
+|     i_register_file   |   register_file |         73 |          1 |      72 |    0 |   0 |      0 |      0 |            0 |
+|     i_station_alu     |     station_alu |        144 |        144 |       0 |    0 |   0 |      0 |      0 |            0 |
+|     i_station_shifter | station_shifter |        121 |        121 |       0 |    0 |   0 |      0 |      0 |            0 |
++-----------------------+-----------------+------------+------------+---------+------+-----+--------+--------+--------------+
+* Note: The sum of lower-level cells may be larger than their parent cells total, due to cross-hierarchy LUT combining
+
+

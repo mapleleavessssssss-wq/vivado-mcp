@@ -1,7 +1,7 @@
 """报告工具：get_io_report / get_timing_report。
 
 两个工具都把 Vivado 原始表格文本解析为结构化数据（JSON / 格式化文本），
-便于 LLM 精确提取数值。通用的报告命令（utilization / power / drc 等）
+便于 LLM 精确提取数值。没有专门工具的报告命令（drc / clocks 等）
 请直接用 ``run_tcl("report_xxx -return_string")``，无需包装。
 """
 
@@ -13,6 +13,13 @@ import re
 from mcp.server.mcpserver import Context
 
 from vivado_mcp.analysis import run_status
+from vivado_mcp.analysis.design_health import (
+    DesignHealth,
+    format_design_health,
+    parse_congestion,
+    parse_modules,
+    parse_power,
+)
 from vivado_mcp.analysis.drc_report import CheckReport, parse_check_reports
 from vivado_mcp.analysis.io_parser import parse_report_io
 from vivado_mcp.analysis.ip_status_parser import format_ip_status_report, parse_ip_status
@@ -382,8 +389,9 @@ async def get_utilization_report(
     detail: bool = False,
     session_id: str = "default",
     ctx: Context = None,
+    health: bool = False,
 ) -> str:
-    """获取资源占用摘要(LUT/FF/BRAM/DSP/IO)。
+    """获取资源占用摘要(LUT/FF/BRAM/DSP/IO);health=True 时一次查完资源、功耗、温度和拥塞。
 
     执行 ``report_utilization -return_string`` 并从多个表格里抽取核心资源行,
     高亮超过 90% 占用的 [CRITICAL] 项和 70-90% 的 [WARN] 项。
@@ -392,15 +400,21 @@ async def get_utilization_report(
     - 综合后检查"LUT 够不够 / BRAM 够不够"
     - 时序收敛困难时先看资源是否超限(> 90% 会导致拥塞)
     - detail=True 进一步看 BRAM 由 RAMB36 还是 RAMB18 组成(优化位宽/级联时用)
+    - 用户问"设计还健康吗""功耗多少""会不会太热""拥塞严不严重"时用 health=True:
+      先给结论,再列功耗、结温、拥塞等级和位置、最占资源的模块、资源占用
 
     Args:
         detail: True 时末尾附加 Block RAM 明细段(RAMB36/FIFO* / RAMB36E1 only /
             RAMB18 的 used/available)。默认 False,输出与原有格式一致。
         session_id: 目标会话 ID。
+        health: True 时另外运行 report_power、report_design_analysis -congestion 和
+            层次资源报告,大设计可能要几分钟。没有读出来的项目会写明。默认 False。
     """
     session = _require_session(ctx, session_id)
     if not session:
         return _no_session(ctx, session_id)
+    if health:
+        return await _design_health(session, detail)
 
     try:
         result = await session.execute(
@@ -416,6 +430,55 @@ async def get_utilization_report(
         return format_utilization_report(report, detail=detail)
     except Exception as e:
         return f"[ERROR] 获取资源占用失败: {e}"
+
+
+async def _design_health(session, detail: bool) -> str:
+    """依次运行几份报告。一项失败只影响这一项,原因写进结果。"""
+    h = DesignHealth()
+
+    async def run(key: str, command: str, timeout: float) -> str:
+        """返回命令输出;失败时记下原因并返回空字符串。"""
+        try:
+            result = await session.execute(command, timeout=timeout)
+        except Exception as e:
+            h.errors[key] = str(e) or type(e).__name__
+        else:
+            if not result.is_error:
+                if result.output.strip():
+                    return result.output
+                h.errors[key] = "Vivado 返回了空的报告"
+            else:
+                h.errors[key] = f"rc={result.return_code}: {result.output.strip()[:300]}"
+        logger.warning("设计健康检查 %s 失败: %s", key, h.errors[key])
+        return ""
+
+    util = await run("util", "report_utilization -return_string", 60.0)
+    # 没有打开设计时每份报告都是同一个错误,不必再试
+    if "no open design" in h.errors.get("util", "").lower():
+        return (
+            f"[ERROR] 没有打开的设计，资源、功耗和拥塞都查不到。\n{h.errors['util']}\n\n"
+            "提示: 请先打开综合或实现后的设计，例如 run_tcl('open_run impl_1')。"
+        )
+    stage_output = await run("stage", QUERY_DESIGN_STAGE, 30.0)
+    if util:
+        h.util = parse_utilization(util)
+        h.stage, _ = report_context(util)
+    if h.stage == "unknown":
+        h.stage, _ = physical_design_stage(stage_output)
+    h.open_run = other_open_run(stage_output, "")
+    h.stale = stale_note(stage_output)
+
+    if power := await run("power", "report_power -return_string", 180.0):
+        h.power = parse_power(power)
+    # 没有布局时这份报告是空的
+    if h.stage != "post-synth" and (congestion := await run(
+            "congestion", "report_design_analysis -congestion -return_string", 120.0)):
+        h.congestion = parse_congestion(congestion)
+    if modules := await run(
+            "modules", "report_utilization -hierarchical -hierarchical_depth 5 -return_string",
+            60.0):
+        h.modules = parse_modules(modules)
+    return format_design_health(h, detail=detail)
 
 
 @mcp.tool()

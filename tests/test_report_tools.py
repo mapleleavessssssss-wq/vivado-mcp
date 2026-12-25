@@ -2,6 +2,7 @@
 
 通过 mock VivadoSession 与 MCP Context,覆盖:
 - get_utilization_report 的 detail 参数(C2:Block RAM 明细)与向后兼容
+- get_utilization_report 的 health 参数:各阶段的内容,单项失败不影响其他项
 - get_timing_report / check_bitstream_readiness / get_pre_commit_summary
   对 NA 时序摘要(无约束设计)的降级行为 —— 不崩溃、不假 PASS、不假 READY
 """
@@ -297,6 +298,138 @@ class TestGetUtilizationReportDetail:
             result = await get_utilization_report(ctx=_mock_context())
 
         assert "[ERROR]" in result
+
+
+# ====================================================================== #
+#  get_utilization_report: health 参数
+# ====================================================================== #
+
+
+def _route_lines(name: str) -> str:
+    return "\n".join(
+        f"VMCP_TIMING_ROUTE:{line}" for line in _load_fixture(name).splitlines()
+    )
+
+
+class TestGetUtilizationReportHealth:
+    _ROUTED = _route_lines("timing_route_status_routed_2019.txt")
+    _SYNTH = _route_lines("timing_route_status_synth_2019.txt")
+
+    async def _run(self, **changes):
+        """按命令返回样例;值为异常时抛出,为 TclResult 时原样返回。"""
+        from vivado_mcp.tools.report_tools import get_utilization_report
+
+        replies = {
+            "stage": f"VMCP_OPEN_RUN:impl_1\n{self._ROUTED}",
+            "util": _load_fixture("sample_report_utilization.txt"),
+            "power": _load_fixture("power_routed_2019.txt"),
+            "congestion": _load_fixture("congestion_ug906_2019_1.txt"),
+            "modules": _load_fixture("utilization_hierarchical_2019.txt"),
+        } | changes
+        asked = []
+
+        async def execute(command, timeout):
+            key = (
+                "modules" if "-hierarchical" in command
+                else "util" if command.startswith("report_utilization")
+                else "power" if command.startswith("report_power")
+                else "congestion" if "-congestion" in command
+                else "stage"
+            )
+            asked.append(key)
+            reply = replies[key]
+            if isinstance(reply, Exception):
+                raise reply
+            return reply if isinstance(reply, TclResult) else _make_tcl_result(reply)
+
+        session = AsyncMock()
+        session.execute = execute
+        with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
+            return await get_utilization_report(health=True, ctx=_mock_context()), asked
+
+    @pytest.mark.asyncio
+    async def test_one_call_covers_everything(self):
+        out, asked = await self._run()
+        assert out.startswith("结论: 需要注意 1 项: 布线拥塞最高 6 级。")
+        assert "打开的是 impl_1。设计阶段: 布线后" in out
+        for text in ("总功耗 6.506 W", "结温 36.6 °C", "i_program_counter", "Slice LUTs"):
+            assert text in out
+        assert sorted(asked) == ["congestion", "modules", "power", "stage", "util"]
+
+    @pytest.mark.asyncio
+    async def test_default_runs_only_one_command(self):
+        from vivado_mcp.tools.report_tools import get_utilization_report
+
+        session = AsyncMock()
+        session.execute.return_value = _make_tcl_result(
+            _load_fixture("sample_report_utilization.txt"))
+        with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
+            out = await get_utilization_report(ctx=_mock_context())
+        assert session.execute.await_count == 1
+        assert "结论" not in out
+
+    @pytest.mark.asyncio
+    async def test_synthesized_design_skips_congestion(self):
+        util = _load_fixture("sample_report_utilization.txt")
+        out, asked = await self._run(
+            util=util.replace("Design State : Routed", "Design State : Synthesized"),
+            stage=self._SYNTH)
+        assert "congestion" not in asked
+        assert "设计阶段: 综合后" in out
+        assert "拥塞要等布局布线后才能查" in out
+
+    @pytest.mark.asyncio
+    async def test_placed_design_uses_report_header(self):
+        util = _load_fixture("sample_report_utilization.txt")
+        out, asked = await self._run(
+            util=util.replace("Design State : Routed", "Design State : Fully Placed"), stage="")
+        assert "congestion" in asked
+        assert "设计阶段: 布局后" in out
+
+    @pytest.mark.asyncio
+    async def test_stage_falls_back_to_route_status(self):
+        util = _load_fixture("sample_report_utilization.txt")
+        out, asked = await self._run(
+            util=util.replace("| Design State : Routed\n", ""), stage=self._SYNTH)
+        assert "congestion" not in asked
+        assert "设计阶段: 综合后" in out
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("key,kept", [
+        ("util", "总功耗 6.506 W"), ("power", "Slice LUTs"),
+        ("congestion", "总功耗 6.506 W"), ("modules", "总功耗 6.506 W"),
+        ("stage", "设计阶段: 布线后"),
+    ])
+    @pytest.mark.parametrize("failure", [
+        _make_tcl_result("ERROR: broken here", 1), RuntimeError("broken here"),
+    ])
+    async def test_one_failure_does_not_stop_the_rest(self, key, kept, failure):
+        out, asked = await self._run(**{key: failure})
+        assert kept in out
+        assert len(asked) == 5
+        if key != "stage":
+            assert "没有读出来" in out and "broken here" in out
+
+    @pytest.mark.asyncio
+    async def test_empty_report_is_not_success(self):
+        out, _ = await self._run(congestion="  \n")
+        assert "Vivado 返回了空的报告" in out
+        assert "拥塞没有读全，不能算作没有问题" in out
+
+    @pytest.mark.asyncio
+    async def test_no_open_design(self):
+        message = ("ERROR: [Common 17-53] User Exception: No open design. Please open an "
+                   "elaborated, synthesized or implemented design before executing this command.")
+        out, asked = await self._run(util=_make_tcl_result(message, 1))
+        assert out.startswith("[ERROR] 没有打开的设计")
+        assert "open_run impl_1" in out
+        assert asked == ["util"]
+
+    @pytest.mark.asyncio
+    async def test_stale_run_is_reported(self):
+        out, _ = await self._run(
+            stage=f"VMCP_OPEN_RUN:impl_1\nVMCP_RUN_STALE:impl_1\n{self._ROUTED}")
+        assert "impl_1 的结果已过期" in out
 
 
 # ====================================================================== #
