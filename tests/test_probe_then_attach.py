@@ -16,8 +16,18 @@ from collections.abc import Callable
 import pytest
 
 from vivado_mcp.vivado import session_manager as sm_module
+from vivado_mcp.vivado import sim_process
 from vivado_mcp.vivado.gui_session import GuiSession, probe_vmcp_server
 from vivado_mcp.vivado.session_manager import SessionManager
+
+
+def record_kills(monkeypatch) -> list[int]:
+    """拦下 Windows 上结束进程树的调用,返回记录进程号的列表。假进程号绝不能碰真实进程。"""
+    kills: list[int] = []
+    monkeypatch.setattr(
+        sim_process, "end_tree", lambda pid, _timeout, _left: kills.append(pid), raising=False
+    )
+    return kills
 
 
 def _serve_length_prefix(
@@ -304,8 +314,6 @@ class TestGuiSessionProbeThenAttach:
         显式端口路径(port>0,无现存 server)→ spawn 应把**该确切端口**注入 tcl,
         不再注入"池起点"。这里 mock subprocess 拦下写好的临时脚本内容校验。
         """
-        import subprocess as subprocess_mod
-
         explicit_port = _find_unused_port()
         captured: dict[str, str] = {}
 
@@ -331,8 +339,8 @@ class TestGuiSessionProbeThenAttach:
         monkeypatch.setattr(
             "asyncio.create_subprocess_exec", fake_exec
         )
-        # start 超时路径现在会清理 spawn 的进程(taskkill),拦下防真杀 pid 4242
-        monkeypatch.setattr(subprocess_mod, "run", lambda *a, **kw: None)
+        # start 超时路径会清理 spawn 的进程,拦下防真杀 pid 4242
+        record_kills(monkeypatch)
 
         sess = GuiSession(
             vivado_path="/fake/vivado",
@@ -352,8 +360,6 @@ class TestGuiSessionProbeThenAttach:
 
     async def test_spawn_auto_alloc_injects_allocated_port(self, monkeypatch):
         """port=0 路径:注入 tcl 的 VMCP_PORT_PREF 必须等于 auto-alloc 出的确切端口。"""
-        import subprocess as subprocess_mod
-
         captured: dict[str, str] = {}
 
         async def fake_exec(*args, **kwargs):
@@ -373,8 +379,8 @@ class TestGuiSessionProbeThenAttach:
             return _FakeProc()
 
         monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
-        # 拦下超时清理路径的 taskkill,防真杀 pid 777
-        monkeypatch.setattr(subprocess_mod, "run", lambda *a, **kw: None)
+        # 拦下超时清理路径,防真杀 pid 777
+        record_kills(monkeypatch)
 
         sess = GuiSession(
             vivado_path="/fake/vivado",
@@ -389,20 +395,13 @@ class TestGuiSessionProbeThenAttach:
         assert f"set ::VMCP_PORT_PREF {sess._allocated_port}" in captured["tcl"]
 
     async def test_stop_kills_by_recorded_pid(self, monkeypatch):
-        """spawn 路径记下 pid;stop 在双守卫通过时按该 pid 调 taskkill(Win)/proc.kill(Unix)。"""
-        import subprocess as subprocess_mod
+        """spawn 路径记下 pid;stop 在双守卫通过时按该 pid 结束进程树(Win)/proc.kill(Unix)。"""
         import sys
 
         recorded_pid = 31337
-        kill_calls: list[list[str]] = []
         killed = {"flag": False}
-
-        def fake_run(cmd, *a, **kw):
-            kill_calls.append(cmd)
-            return None
-
-        # start 超时清理路径 + stop 强杀路径都会走 taskkill,统一拦下记录
-        monkeypatch.setattr(subprocess_mod, "run", fake_run)
+        # start 超时清理路径 + stop 强杀路径都会结束进程树,统一拦下记录
+        kill_calls = record_kills(monkeypatch)
 
         async def fake_exec(*args, **kwargs):
             class _FakeProc:
@@ -432,8 +431,8 @@ class TestGuiSessionProbeThenAttach:
         assert sess.pid == recorded_pid
 
         # 让 stop 进入强杀分支:state 置成 READY 以触发双守卫内逻辑
-        # (这里不需要真连接,只验 taskkill/kill 用对了 pid)
-        # start 超时清理已记录过 taskkill,清掉只看 stop 的调用
+        # (这里不需要真连接,只验强杀用对了 pid)
+        # start 超时清理已记录过一次,清掉只看 stop 的调用
         kill_calls.clear()
 
         # 重新构造一个 fake proc 给 stop 用(start 里的已被消费)
@@ -459,9 +458,7 @@ class TestGuiSessionProbeThenAttach:
         await sess.stop(timeout=1.0)
 
         if sys.platform == "win32":
-            assert kill_calls, "Windows 应调用 taskkill"
-            assert str(recorded_pid) in kill_calls[0], "taskkill 必须用记录的 pid"
-            assert "/T" in kill_calls[0], "必须保留 /T 递归杀进程树"
+            assert kill_calls == [recorded_pid], "必须用记录的 pid 结束整个进程树"
         else:
             assert killed["flag"] is True, "Unix 应调用 proc.kill"
 
@@ -601,10 +598,10 @@ class TestHandshakeTokenUnified:
 class TestStartTimeoutCleansSpawnedProc:
     async def test_start_timeout_kills_spawned_proc(self, monkeypatch):
         """超时抛错前必须清理自己 spawn 的 Vivado(否则成无人管的孤儿)。"""
-        import subprocess as subprocess_mod
         import sys
 
-        recorded: dict[str, object] = {"taskkill": [], "killed": False}
+        kills = record_kills(monkeypatch)
+        recorded = {"killed": False}
 
         async def fake_exec(*args, **kwargs):
             class _FakeProc:
@@ -621,12 +618,6 @@ class TestStartTimeoutCleansSpawnedProc:
 
         monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
 
-        def fake_run(cmd, *a, **kw):
-            recorded["taskkill"].append(cmd)
-            return None
-
-        monkeypatch.setattr(subprocess_mod, "run", fake_run)
-
         sess = GuiSession(
             vivado_path="/fake/vivado",
             session_id="orphan-cleanup",
@@ -637,21 +628,13 @@ class TestStartTimeoutCleansSpawnedProc:
             await sess.start(timeout=1.0)
 
         if sys.platform == "win32":
-            assert recorded["taskkill"], "Windows 超时清理应调用 taskkill"
-            cmd = recorded["taskkill"][0]
-            assert "24680" in cmd, "taskkill 必须用 spawn 时记录的 pid"
-            assert "/T" in cmd, "必须 /T 递归杀进程树"
+            assert kills == [24680], "必须用 spawn 时记录的 pid 结束整个进程树"
         else:
             assert recorded["killed"] is True, "Unix 超时清理应调用 proc.kill"
 
     async def test_cleanup_noop_without_spawned_proc(self, monkeypatch):
         """反例:没 spawn 进程(attach 路径)时清理是 no-op,绝不误杀。"""
-        import subprocess as subprocess_mod
-
-        def fail_run(*a, **kw):
-            raise AssertionError("不该调用 taskkill")
-
-        monkeypatch.setattr(subprocess_mod, "run", fail_run)
+        kills = record_kills(monkeypatch)
 
         sess = GuiSession(
             vivado_path="/fake/vivado",
@@ -661,6 +644,7 @@ class TestStartTimeoutCleansSpawnedProc:
         )
         # _proc is None → 直接返回,不抛不杀
         await sess._cleanup_failed_spawn()
+        assert not kills
 
 
 # --------------------------------------------------------------------------- #
@@ -1052,8 +1036,6 @@ class TestPendingSpawnPorts:
 
     async def test_spawn_registers_then_clears_pending_port(self, monkeypatch):
         """spawn 连接循环期间端口在 pending 集合里;start 退出(含失败)后移除。"""
-        import subprocess as subprocess_mod
-
         from vivado_mcp.vivado import gui_session as gs_module
 
         port = _find_unused_port()
@@ -1073,7 +1055,7 @@ class TestPendingSpawnPorts:
             return _FakeProc()
 
         monkeypatch.setattr("asyncio.create_subprocess_exec", fake_exec)
-        monkeypatch.setattr(subprocess_mod, "run", lambda *a, **kw: None)
+        record_kills(monkeypatch)
 
         orig_sleep = asyncio.sleep
 

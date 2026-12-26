@@ -21,6 +21,7 @@ import time
 from abc import ABC, abstractmethod
 from enum import Enum
 
+from vivado_mcp.vivado import sim_process
 from vivado_mcp.vivado.tcl_utils import TclResult
 
 logger = logging.getLogger(__name__)
@@ -124,36 +125,67 @@ def _descendants(pid: int) -> list[int]:
 
 
 async def kill_process_tree(
-    proc: asyncio.subprocess.Process, pid: int, timeout: float
+    proc: asyncio.subprocess.Process,
+    pid: int,
+    timeout: float,
+    left: dict[int, float] | None = None,
 ) -> None:
     """强制结束 MCP 启动的 Vivado,并等它退出。
 
     Windows 上 ``proc`` 是 vivado.bat 的 cmd 外壳,只结束它会留下 vivado.exe,
-    所以用 ``taskkill /T`` 结束整个进程树。Unix 上 ``proc`` 可能是没有 exec 的包装脚本,
+    所以结束整个进程树。Unix 上 ``proc`` 可能是没有 exec 的包装脚本,
     所以连它的子孙进程一起结束。不用单独的进程组:有些客户端靠结束整组进程来收尾,
     那样会漏掉 Vivado。
 
+    ``left`` 记着没能结束的进程(只有 Windows 用),再次调用时传同一个,见 ``end_tree``。
+
     Raises:
         asyncio.TimeoutError: 超过 ``timeout`` 秒仍未退出。
+        OSError: 结束不了,例如没有权限。
     """
     if sys.platform == "win32":
         # 放到线程里:服务端退出时要同时结束多个 Vivado,不能一个等一个
         try:
             await asyncio.to_thread(
-                subprocess.run,
-                ["taskkill", "/F", "/T", "/PID", str(pid)],
-                capture_output=True,
-                timeout=timeout,
+                sim_process.end_tree, pid, timeout, {} if left is None else left
             )
-        except subprocess.TimeoutExpired as exc:
-            raise asyncio.TimeoutError(f"taskkill {timeout}s 内没有完成") from exc
+        except TimeoutError as exc:  # Python 3.10 里和 asyncio 的不是同一个
+            raise asyncio.TimeoutError(str(exc)) from exc
     else:
         children = await asyncio.to_thread(_descendants, proc.pid)
         proc.kill()
         for child in children:
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.kill(child, signal.SIGKILL)
-    await asyncio.wait_for(proc.wait(), timeout=timeout)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=timeout)
+    except asyncio.TimeoutError as exc:
+        raise asyncio.TimeoutError(f"进程 {pid} 在 {timeout:g} 秒内没有退出") from exc
+
+
+async def spawn_process(*args, **kwargs) -> asyncio.subprocess.Process:
+    """启动进程。正在创建时被取消,也等它创建完,连子进程一起结束后再抛出。
+
+    asyncio 自己只会结束 vivado.bat 的外壳,刚启动的 Vivado 会一直留在后台。
+    """
+    creating = asyncio.ensure_future(asyncio.create_subprocess_exec(*args, **kwargs))
+
+    async def end() -> None:
+        try:
+            proc = await creating
+            await kill_process_tree(proc, proc.pid, timeout=10.0)
+        except (OSError, asyncio.TimeoutError) as exc:
+            logger.warning("取消启动时清理 Vivado 进程失败: %s", exc)
+
+    try:
+        return await asyncio.shield(creating)
+    except asyncio.CancelledError:
+        ending = asyncio.ensure_future(end())
+        while not ending.done():
+            # 清理途中可能又被取消,也要等它做完
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait({ending})
+        raise
 
 
 class BaseSession(ABC):
@@ -171,6 +203,8 @@ class BaseSession(ABC):
         self.session_id = session_id
         self._state: SessionState = SessionState.STOPPED
         self._start_time: float | None = None
+        # 强制关闭时没能结束的进程,再次关闭时接着结束。见 kill_process_tree
+        self._left: dict[int, float] = {}
 
     @property
     def state(self) -> SessionState:

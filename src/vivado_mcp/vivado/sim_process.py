@@ -5,6 +5,8 @@
 启动它的可能是 Vivado(vivado.exe),也可能是命令行的 xsim。只结束 xsimk 时,Vivado 不会退出。
 
 只能看到和结束当前用户自己的进程。
+
+Windows 上强制关闭 Vivado 也用这里的 ``end_tree``。
 """
 
 from __future__ import annotations
@@ -140,6 +142,7 @@ if sys.platform == "win32":
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     _PROCESS_TERMINATE = 0x1
     _SYNCHRONIZE = 0x100000
+    _ERROR_INVALID_PARAMETER = 87  # OpenProcess:没有这个进程号
     _INVALID_HANDLE = ctypes.c_void_p(-1).value
     # FILETIME 从 1601 年起算,单位 100 纳秒
     _EPOCH = 11644473600
@@ -198,7 +201,8 @@ if sys.platform == "win32":
         created, _exited, kernel, user = map(_seconds, times)
         return SimProcess(pid, path.value, created - _EPOCH, kernel + user, parent)
 
-    def _list_windows() -> Iterator[SimProcess]:
+    def _snapshot() -> dict[int, tuple[str, int]]:
+        """全部进程:进程号 → (程序名, 父进程号)。"""
         snapshot = _k32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
         if snapshot == _INVALID_HANDLE:
             raise ctypes.WinError(ctypes.get_last_error())
@@ -211,6 +215,10 @@ if sys.platform == "win32":
                 more = _k32.Process32NextW(snapshot, ctypes.byref(entry))
         finally:
             _k32.CloseHandle(snapshot)
+        return names
+
+    def _list_windows() -> Iterator[SimProcess]:
+        names = _snapshot()
         for pid, (name, ppid) in names.items():
             if name.lower() != _KERNEL:
                 continue
@@ -231,3 +239,83 @@ if sys.platform == "win32":
             if _k32.WaitForSingleObject(handle, int(_EXIT_TIMEOUT * 1000)):
                 raise OSError("已经要求结束,但进程没有退出")
         return True
+
+    def _created(handle: int) -> float:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not _k32.GetProcessTimes(handle, *map(ctypes.byref, times)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return _seconds(times[0])
+
+    def end_tree(root: int, timeout: float, left: dict[int, float]) -> None:
+        """结束本进程启动的 ``root`` 和它的全部子孙进程,等它们真正退出才返回。
+
+        ``taskkill /T`` 只列一次名单,中间刚启动的会一直留在后台,而且不等进程退出就返回。
+        这里等名单上的都退出后再列一次,直到没有新的。
+
+        ``left`` 是上次没能结束的进程:进程号 → 启动时刻。这次接着结束,最后换成仍没退出的。
+        父进程退出后就查不到它们是谁启动的了,所以要由调用方记着。
+
+        Raises:
+            TimeoutError: 有进程超过 ``timeout`` 秒仍未退出。
+            OSError: 有进程结束不了。
+        """
+        deadline = time.monotonic() + timeout
+        errors: list[OSError] = []
+        me = os.getpid()
+        before = dict(left)
+        left.clear()
+        # 进程号 → 启动时刻。句柄留到最后才关,期间这些号码不会分给别的程序
+        tree: dict[int, float] = {}
+        with contextlib.ExitStack() as held:
+            while True:
+                children: dict[int, list[int]] = {me: []}
+                for pid, (_, parent) in _snapshot().items():
+                    if pid in tree:
+                        continue
+                    if pid in before or (parent == me and pid == root):
+                        children[me].append(pid)
+                    elif parent != me:
+                        children.setdefault(parent, []).append(pid)
+                found: list[int] = []
+                todo = [me, *tree]
+                while todo:
+                    parent = todo.pop()
+                    for pid in children.get(parent, []):
+                        try:
+                            created = _created(
+                                held.enter_context(_open(pid, _PROCESS_QUERY_LIMITED_INFORMATION))
+                            )
+                        except OSError as exc:
+                            if exc.winerror != _ERROR_INVALID_PARAMETER:  # 不是刚好自己退出了
+                                errors.append(exc)
+                            continue
+                        # 比父进程还早,或者和上次记的不同:号码换过人,是别人的程序
+                        if created >= tree.get(parent, 0.0) and before.get(pid, created) == created:
+                            tree[pid] = created
+                            found.append(pid)
+                            todo.append(pid)
+                if not found:
+                    break
+                waiting = {}
+                for pid in found:
+                    try:
+                        handle = held.enter_context(_open(pid, _PROCESS_TERMINATE | _SYNCHRONIZE))
+                    except OSError as exc:
+                        if exc.winerror != _ERROR_INVALID_PARAMETER:
+                            errors.append(exc)
+                            left[pid] = tree[pid]
+                        continue
+                    refused = None
+                    if not _k32.TerminateProcess(handle, 1):
+                        refused = ctypes.WinError(ctypes.get_last_error())
+                    waiting[pid] = (handle, refused)
+                for pid, (handle, refused) in waiting.items():
+                    remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                    # 正在退出的进程不接受结束要求,所以只看它最后退出了没有
+                    if _k32.WaitForSingleObject(handle, remaining):
+                        errors.append(
+                            refused or TimeoutError(f"进程 {pid} 在 {timeout:g} 秒内没有退出")
+                        )
+                        left[pid] = tree[pid]
+        if errors:
+            raise errors[0]

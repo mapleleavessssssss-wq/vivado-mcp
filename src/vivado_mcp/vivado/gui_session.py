@@ -48,6 +48,7 @@ from vivado_mcp.vivado.base_session import (
     is_sim_command,
     kill_process_tree,
     sim_hint,
+    spawn_process,
     vivado_child_env,
 )
 from vivado_mcp.vivado.tcl_utils import (
@@ -533,6 +534,8 @@ class GuiSession(BaseSession):
         self._ended_at: float | None = None
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
+        # 强制关闭没成功时,记着这是不是正常停止,再次关闭时按它清理文件。
+        self._expected_stop: bool | None = None
         self._connected_port: int | None = None
         self._lock = asyncio.Lock()
         self._closing = False
@@ -630,6 +633,8 @@ class GuiSession(BaseSession):
     def is_alive(self) -> bool:
         if self._state in (SessionState.DEAD, SessionState.STOPPED):
             return False
+        if self._expected_stop is not None:  # 强制关闭没成功,Vivado 还在
+            return True
         if self._writer is None:
             return False
         # 对端正常关闭(FIN)时 StreamWriter 不会自动关,要看 reader 是否已读到 EOF。
@@ -819,7 +824,7 @@ class GuiSession(BaseSession):
                 # stdout/stderr，保留 .bat / loader 提前失败时的错误。
                 # 父进程句柄在启动成功、异常或取消时均关闭，子进程持有自己的副本。
                 with self._launcher_log_path.open("xb", buffering=0) as launcher_log:
-                    self._proc = await asyncio.create_subprocess_exec(
+                    self._proc = await spawn_process(
                         spawn_path,
                         "-mode", "gui",
                         "-source", tmp_script,
@@ -1055,7 +1060,7 @@ class GuiSession(BaseSession):
             self.session_id, kill_pid,
         )
         try:
-            await kill_process_tree(self._proc, kill_pid, timeout=10.0)
+            await kill_process_tree(self._proc, kill_pid, 10.0, self._left)
         except Exception as e:
             logger.warning(
                 "清理 spawn 失败的 Vivado (pid=%s) 异常: %s", kill_pid, e
@@ -1597,8 +1602,10 @@ class GuiSession(BaseSession):
 
         新策略:
         1. 先通过 TCP 发 Tcl ``exit`` 让 Vivado 优雅退出(会自动清 pid 文件)
-        2. 若超时,Windows 用 ``taskkill /F /T`` 递归杀进程树,Unix 用 SIGKILL
+        2. 若超时,强制结束整个进程树
         3. 正常停止时清理本实例留下的文件;意外退出时一律不删,它们是诊断证据
+
+        没能结束时抛异常,会话仍算在运行,可以再关一次。
         """
         # 服务端退出时可能和用户的 stop_session 同时进行,先完成的会把 _proc 清掉
         proc = self._proc
@@ -1612,6 +1619,8 @@ class GuiSession(BaseSession):
         expected_stop = was_alive and not foreign and (
             self._proc is None or self._proc.returncode is None
         )
+        if self._expected_stop is not None:
+            expected_stop = self._expected_stop
 
         self._closing = True
         self._state = SessionState.STOPPING
@@ -1662,34 +1671,32 @@ class GuiSession(BaseSession):
             self._writer = None
             self._reader = None
 
-        # 步骤 3:确保进程真退出。Windows 用 taskkill /T 递归杀树
+        # 步骤 3:确保进程真退出。超时就强制结束整个进程树
         # 外部 attach(显式 attach_only 或 probe 命中)不杀进程
         if (
             proc is not None
             and not self._attach_only
             and not self._attached_external
         ):
-            if proc.returncode is None:
-                # taskkill 用记录的 launcher pid(spawn 时存),即使 self._proc 引用因故
-                # 丢失也能按确切 pid 精杀;正常情况它等于 self._proc.pid。
-                kill_pid = (
-                    self._launcher_pid if self._launcher_pid is not None else proc.pid
-                )
+            exited = proc.returncode is not None
+            if not exited:
                 # 先给 Vivado 一点时间自己退(响应 Tcl exit)
                 skip_wait = starting or (busy and self.exiting)
                 try:
                     await asyncio.wait_for(proc.wait(), timeout=0 if skip_wait else 5.0)
+                    exited = True
                 except asyncio.TimeoutError:
-                    # 没退,强杀
-                    try:
-                        await kill_process_tree(proc, kill_pid, timeout)
-                    except asyncio.TimeoutError:
-                        logger.warning(
-                            "Vivado 进程 PID=%s 未在 %ss 内退出,可能成为孤儿进程",
-                            kill_pid, timeout,
-                        )
-                    except Exception as e:
-                        logger.warning("强杀 Vivado 进程异常: %s", e)
+                    pass
+            # 没退就强杀。上次没关掉时外壳可能已经退出,下面的 Vivado 还在
+            if not exited or self._left:
+                # 强杀用记录的 launcher pid(spawn 时存),即使 self._proc 引用因故
+                # 丢失也能按确切 pid 精杀;正常情况它等于 self._proc.pid。
+                kill_pid = (
+                    self._launcher_pid if self._launcher_pid is not None else proc.pid
+                )
+                self._expected_stop = expected_stop
+                await kill_process_tree(proc, kill_pid, timeout, self._left)
+                self._expected_stop = None
             self._proc = None
 
         # 步骤 4:清理本实例留下的文件(Vivado 强杀时不会自己删)

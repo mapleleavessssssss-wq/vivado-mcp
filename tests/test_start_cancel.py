@@ -7,6 +7,7 @@ import sys
 import pytest
 
 from tests.test_spawn_ownership import OwnedVivado, spawn  # noqa: F401
+from vivado_mcp.vivado import base_session
 from vivado_mcp.vivado import session_manager as sm
 from vivado_mcp.vivado.gui_session import GuiSession
 
@@ -174,9 +175,8 @@ def _listening(port: int) -> bool:
         return False
 
 
-@pytest.mark.parametrize("mode", ["gui", "tcl"])
-async def test_cancel_ends_real_process_tree(tmp_path, monkeypatch, mode):
-    """真实进程:Windows 上 vivado.bat 外壳下面的进程也要结束。"""
+def _fake_vivado(tmp_path, monkeypatch):
+    """返回 (启动脚本, 假 Vivado 写端口号的文件)。Windows 上启动脚本和假 Vivado 是两层进程。"""
     monkeypatch.setenv("VIVADO_MCP_LOG_DIR", str(tmp_path / "logs"))
     child, port_file = tmp_path / "child.py", tmp_path / "port.txt"
     child.write_text(_CHILD, encoding="utf-8")
@@ -187,18 +187,87 @@ async def test_cancel_ends_real_process_tree(tmp_path, monkeypatch, mode):
         vivado = tmp_path / "vivado"
         vivado.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{child}" "{port_file}"\n')
         vivado.chmod(0o755)
+    return vivado, port_file
 
-    manager = sm.SessionManager(str(vivado))
-    task = asyncio.create_task(manager.start_session("s", mode=mode, port=0, timeout=30))
+
+async def _wait_port(port_file) -> int:
     for _ in range(200):
         if port_file.exists() and port_file.read_text().endswith("\n"):
             break
         await asyncio.sleep(0.05)
     port = int(port_file.read_text())
     assert _listening(port)
+    return port
+
+
+@pytest.mark.parametrize("mode", ["gui", "tcl"])
+async def test_cancel_ends_real_process_tree(tmp_path, monkeypatch, mode):
+    """真实进程:Windows 上 vivado.bat 外壳下面的进程也要结束。"""
+    vivado, port_file = _fake_vivado(tmp_path, monkeypatch)
+    manager = sm.SessionManager(str(vivado))
+    task = asyncio.create_task(manager.start_session("s", mode=mode, port=0, timeout=30))
+    port = await _wait_port(port_file)
 
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     await asyncio.wait_for(manager.close_all(), timeout=5.0)
+    # 不能再等:close_all 返回就表示已经结束
     assert not _listening(port)
+
+
+@pytest.mark.parametrize("mode", ["gui", "tcl"])
+async def test_cancel_while_the_process_is_being_created(tmp_path, monkeypatch, mode):
+    """进程已经在运行、但还没交给会话时被取消:以前没人记得它,会一直留在后台。"""
+    vivado, port_file = _fake_vivado(tmp_path, monkeypatch)
+    real, created = asyncio.create_subprocess_exec, asyncio.Event()
+
+    async def slow(*args, **kwargs):
+        proc = await real(*args, **kwargs)
+        await _wait_port(port_file)
+        created.set()
+        await asyncio.sleep(0.2)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow)
+    manager = sm.SessionManager(str(vivado))
+    task = asyncio.create_task(manager.start_session("s", mode=mode, port=0, timeout=30))
+    await asyncio.wait_for(created.wait(), 15)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.wait_for(manager.close_all(), timeout=5.0)
+    assert not _listening(int(port_file.read_text()))
+
+
+@pytest.mark.parametrize("step", ["create", "kill"])
+async def test_repeated_cancel_still_ends_the_process(tmp_path, monkeypatch, step):
+    """清理途中又被取消:清理也要做完,不能留下进程。"""
+    vivado, port_file = _fake_vivado(tmp_path, monkeypatch)
+    real, real_kill = asyncio.create_subprocess_exec, base_session.kill_process_tree
+    reached = {"create": asyncio.Event(), "kill": asyncio.Event()}
+
+    async def slow_create(*args, **kwargs):
+        proc = await real(*args, **kwargs)
+        await _wait_port(port_file)
+        reached["create"].set()
+        await asyncio.sleep(0.2)
+        return proc
+
+    async def slow_kill(*args, **kwargs):
+        reached["kill"].set()
+        await asyncio.sleep(0.2)
+        await real_kill(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", slow_create)
+    monkeypatch.setattr(base_session, "kill_process_tree", slow_kill)
+    task = asyncio.create_task(base_session.spawn_process(str(vivado)))
+    await asyncio.wait_for(reached["create"].wait(), 15)
+    task.cancel()
+    await asyncio.wait_for(reached[step].wait(), 15)
+    for _ in range(3):
+        await asyncio.sleep(0.02)
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not _listening(int(port_file.read_text()))

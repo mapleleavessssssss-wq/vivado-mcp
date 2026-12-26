@@ -24,6 +24,7 @@ from vivado_mcp.vivado.base_session import (
     closing_message,
     kill_process_tree,
     sim_hint,
+    spawn_process,
     vivado_child_env,
 )
 from vivado_mcp.vivado.tcl_utils import (
@@ -96,9 +97,9 @@ class SubprocessSession(BaseSession):
 
     @property
     def is_alive(self) -> bool:
-        return (
-            self._process is not None
-            and self._process.returncode is None
+        # 强制关闭没成功时外壳可能已经退出,下面的 Vivado 还在
+        return self._process is not None and (
+            self._process.returncode is None or bool(self._left)
         )
 
     async def start(self, timeout: float = 60.0) -> str:
@@ -125,7 +126,7 @@ class SubprocessSession(BaseSession):
         logger.info("启动 Vivado 会话 '%s': %s", self.session_id, self.vivado_path)
 
         try:
-            self._process = await asyncio.create_subprocess_exec(
+            self._process = await spawn_process(
                 self.vivado_path,
                 "-mode", "tcl",
                 "-nojournal", "-nolog",
@@ -427,7 +428,7 @@ class SubprocessSession(BaseSession):
     async def stop(self, timeout: float = 10.0) -> None:
         """优雅地关闭 Vivado 会话。
 
-        先发送 exit 命令，超时后 kill。
+        先发送 exit 命令，超时后 kill。没能结束时抛异常，会话仍算在运行，可以再关一次。
         """
         # 服务端退出时可能和用户的 stop_session 同时进行,先完成的会把 _process 清掉
         process = self._process
@@ -474,13 +475,8 @@ class SubprocessSession(BaseSession):
                     "Vivado 会话 '%s' 未在 %ss 内退出，强制终止。",
                     self.session_id, grace,
                 )
-                try:
-                    await kill_process_tree(process, process.pid, timeout)
-                except asyncio.TimeoutError:
-                    logger.warning(
-                        "Vivado 进程 PID=%s 未在 %ss 内退出，可能仍在后台",
-                        process.pid, timeout,
-                    )
+        if self.is_alive:
+            await kill_process_tree(process, process.pid, timeout, self._left)
 
         self._state = SessionState.STOPPED
         self._process = None

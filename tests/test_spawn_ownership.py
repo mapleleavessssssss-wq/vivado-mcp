@@ -12,7 +12,7 @@ import subprocess
 import pytest
 
 from tests.test_gui_session_robustness import FakeProc, FakeVivado
-from tests.test_probe_then_attach import _serve_length_prefix
+from tests.test_probe_then_attach import _serve_length_prefix, record_kills
 from vivado_mcp.tcl_scripts import QUERY_VIVADO_PROCESS
 from vivado_mcp.vivado.gui_session import GuiSession, PortState
 from vivado_mcp.vivado.session_manager import SessionManager
@@ -41,10 +41,9 @@ class OwnedVivado(FakeVivado):
 
 @pytest.fixture
 def spawn(monkeypatch, tmp_path):
-    """返回启动函数。假 server 在测试结束时停掉,taskkill 被拦下。"""
+    """返回启动函数。假 server 在测试结束时停掉,不会结束真实进程。"""
     monkeypatch.setenv("VIVADO_MCP_LOG_DIR", str(tmp_path / "logs"))
-    kills: list = []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **kw: kills.append(cmd))
+    record_kills(monkeypatch)
     stops = []
 
     async def port_was_free(*_args, **_kwargs):

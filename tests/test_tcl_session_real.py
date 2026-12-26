@@ -126,16 +126,18 @@ async def test_failed_start_shows_stdout_and_exit_code(monkeypatch, tmp_path):
 
 
 async def test_start_timeout_shows_output_so_far(monkeypatch, tmp_path):
+    # 收到 exit 就退出:测试结束时不能留下它,否则 Windows 上临时目录删不掉
     _use_script(
         monkeypatch, tmp_path,
-        "import time\nprint('waiting for license server', flush=True)\ntime.sleep(60)\n",
+        "import sys\nprint('waiting for license server', flush=True)\n"
+        "for line in sys.stdin:\n    if line.strip() == 'exit':\n        break\n",
     )
     session = SubprocessSession("/fake/vivado", "slow")
-    try:
-        with pytest.raises(RuntimeError, match="waiting for license server"):
-            await session.start(timeout=3.0)
-    finally:
-        await session.stop(timeout=0.1)
+    with pytest.raises(RuntimeError, match="waiting for license server"):
+        await session.start(timeout=3.0)
+    process = session._process
+    await session.stop()
+    assert process.returncode == 0, "应该自己退出,不用强制结束"
 
 
 @needs_tclsh

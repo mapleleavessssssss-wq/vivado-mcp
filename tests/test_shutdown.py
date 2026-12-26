@@ -1,6 +1,7 @@
 """服务端退出、取消 stop_session 时,自己启动的 Vivado 要关掉,别人的不能动。"""
 
 import asyncio
+import functools
 import json
 import os
 import shutil
@@ -14,10 +15,11 @@ from pathlib import Path
 import pytest
 
 from tests.test_gui_session_robustness import FakeProc, FakeVivado, _resp
-from tests.test_probe_then_attach import _serve_length_prefix
-from vivado_mcp.vivado import base_session
-from vivado_mcp.vivado.base_session import kill_process_tree
+from tests.test_probe_then_attach import _serve_length_prefix, record_kills
+from vivado_mcp.vivado import base_session, sim_process
+from vivado_mcp.vivado.base_session import SessionState, kill_process_tree
 from vivado_mcp.vivado.gui_session import GuiSession
+from vivado_mcp.vivado.session import SubprocessSession
 from vivado_mcp.vivado.session_manager import SessionManager
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,10 +83,9 @@ async def test_close_all_stops_sessions_at_the_same_time(monkeypatch):
 
 @pytest.fixture
 def busy_gui(monkeypatch, tmp_path):
-    """返回 (假 Vivado, 端口, 被 taskkill 的命令列表)。命令 HANG 一直不返回。"""
+    """返回 (假 Vivado, 端口, Windows 上被结束的进程号)。命令 HANG 一直不返回。"""
     monkeypatch.setenv("VIVADO_MCP_LOG_DIR", str(tmp_path / "logs"))
-    kills: list = []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **kw: kills.append(cmd))
+    kills = record_kills(monkeypatch)
     fake = FakeVivado()
     port, stop, _ = _serve_length_prefix(fake)
 
@@ -128,7 +129,7 @@ async def test_only_server_exit_skips_the_grace_period(busy_gui, monkeypatch, ex
     real_wait_for = asyncio.wait_for
 
     async def wait_for(awaitable, timeout):
-        if getattr(awaitable, "__qualname__", "") == "FakeProc.wait":
+        if getattr(awaitable, "__qualname__", "") == "FakeProc.wait" and proc.hang:
             waited.append(timeout)
             proc.hang = False  # 之后的强杀立即成功
             awaitable.close()
@@ -251,7 +252,7 @@ def test_server_exit_leaves_no_vivado_behind(tmp_path, how, busy):
         server.close()
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows 用 taskkill /T")
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows 用 end_tree")
 async def test_kill_also_ends_children_of_a_wrapper_script(tmp_path):
     """Linux 的 vivado 是包装脚本,只结束脚本会留下真正的 Vivado。"""
     pid_file = tmp_path / "pid"
@@ -273,7 +274,176 @@ async def test_kill_also_ends_children_of_a_wrapper_script(tmp_path):
         pytest.fail("子进程还在运行")
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Windows 用 taskkill /T")
+async def _sleeping_session(manager, monkeypatch, program) -> SubprocessSession:
+    """登记一个不理会 exit 的 tcl 会话,stop 只等 0.3 秒就强制结束。"""
+    session = SubprocessSession("/x", "s")
+    session._process = await asyncio.create_subprocess_exec(
+        *program, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL
+    )
+    session._state = SessionState.READY
+    monkeypatch.setattr(session, "stop", functools.partial(session.stop, timeout=0.3))
+    manager._sessions["s"] = session
+    return session
+
+
+async def test_stop_that_times_out_can_be_retried(monkeypatch):
+    """强制结束超时:以前仍说已关闭并删掉记录,Vivado 还在运行,也没法再关。"""
+    manager = SessionManager("/x")
+    session = await _sleeping_session(
+        manager, monkeypatch, [sys.executable, "-c", "import time; time.sleep(60)"]
+    )
+    process = session._process
+
+    with monkeypatch.context() as patch:
+        # 结束不了的进程:发出结束要求后没有反应
+        patch.setattr(process, "kill", lambda: None)
+        patch.setattr(sim_process, "end_tree", lambda *_args: None, raising=False)
+        for _ in range(2):
+            with pytest.raises((asyncio.TimeoutError, TimeoutError), match="没有退出"):
+                await manager.stop_session("s")
+            assert manager.get("s") is session
+            assert (await manager.list_sessions(probe_external=False))[0]["state"] == "stopping"
+            with pytest.raises(RuntimeError, match="再调用一次 stop_session"):
+                await session.execute("puts hi")
+    assert process.returncode is None
+
+    assert "已关闭" in await manager.stop_session("s")
+    assert process.returncode is not None
+    assert manager.get("s") is None
+
+
+only_windows = pytest.mark.skipif(sys.platform != "win32", reason="只有 Windows 有 .bat 外壳")
+
+
+@only_windows
+async def test_kill_returns_after_the_process_is_really_gone(tmp_path):
+    """占内存多的进程要几十毫秒才退干净。以前这时就说已关闭,工作目录还被占着,删不掉。"""
+    ready = tmp_path / "ready"
+    code = (
+        "import os, sys, time; m = bytearray(b'x') * (512 << 20); "
+        "open(sys.argv[1] + '.t', 'w').write(str(os.getpid())); "
+        "os.replace(sys.argv[1] + '.t', sys.argv[1]); time.sleep(60)"
+    )
+    shell = tmp_path / "vivado.bat"
+    shell.write_text(f'@"{sys.executable}" -c "{code}" "{ready}"\r\n', encoding="mbcs")
+    proc = await asyncio.create_subprocess_exec(str(shell))
+    for _ in range(400):
+        if ready.exists():
+            break
+        await asyncio.sleep(0.05)
+    with sim_process._open(int(ready.read_text()), sim_process._SYNCHRONIZE) as child:
+        await kill_process_tree(proc, proc.pid, timeout=10)
+        assert sim_process._k32.WaitForSingleObject(child, 0) == 0, "进程还没退出"
+
+
+@only_windows
+async def test_kill_ends_children_started_at_the_last_moment(tmp_path):
+    """外壳正在不停启动子进程时结束它。以前先列名单再结束,中间启动的会一直留在后台。"""
+    shell = tmp_path / "vivado.bat"
+    shell.write_text(
+        '@for /l %%i in (1,1,400) do @start /b "" ping -n 20 127.0.0.1 >nul\r\n'
+    )
+    proc = await asyncio.create_subprocess_exec(str(shell))
+    await asyncio.sleep(0.5)
+    await kill_process_tree(proc, proc.pid, timeout=10)
+    left = [pid for pid, (_, parent) in sim_process._snapshot().items() if parent == proc.pid]
+    for pid in left:
+        os.kill(pid, signal.SIGTERM)
+    assert not left
+
+
+@only_windows
+async def test_retry_ends_what_was_left_after_the_shell_exited(tmp_path, monkeypatch):
+    """第一次只结束了 vivado.bat 的外壳,下面的 Vivado 没退出:再关一次要能找到它。"""
+    pid_file = tmp_path / "pid"
+    code = "import os, sys, time; print(os.getpid(), flush=True); time.sleep(60)"
+    shell = tmp_path / "vivado.bat"
+    shell.write_text(f'@"{sys.executable}" -c "{code}" >"{pid_file}"\r\n', encoding="mbcs")
+    manager = SessionManager("/x")
+    session = await _sleeping_session(manager, monkeypatch, [str(shell)])
+    process = session._process
+    while not (pid_file.exists() and pid_file.read_text().strip()):
+        await asyncio.sleep(0.05)
+    real, shell_only = sim_process._k32.TerminateProcess, []
+
+    def terminate(handle, code):
+        shell_only.append(handle)
+        return real(handle, code) if len(shell_only) == 1 else 1
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sim_process._k32, "TerminateProcess", terminate)
+        with pytest.raises((asyncio.TimeoutError, TimeoutError), match="没有退出"):
+            await manager.stop_session("s")
+        await asyncio.wait_for(process.wait(), 5)
+        with pytest.raises((asyncio.TimeoutError, TimeoutError), match="没有退出"):
+            await manager.stop_session("s")
+    child = int(pid_file.read_text())
+    assert child in sim_process._snapshot()
+    assert manager.get("s") is session, "外壳退出了,Vivado 还在,不能当成已退出"
+
+    assert "已关闭" in await manager.stop_session("s")
+    assert child not in sim_process._snapshot()
+    assert not session._left
+
+
+@only_windows
+async def test_retry_never_ends_a_program_that_reused_the_pid(users_vivado):
+    """上次没退出的进程后来自己退了,号码分给了用户的 Vivado。"""
+    left = {users_vivado: 1.0}  # 启动时刻对不上
+    sim_process.end_tree(0, 5.0, left)
+    assert users_vivado in sim_process._snapshot()
+    assert not left
+
+
+@pytest.fixture
+def users_vivado():
+    """用户自己打开的 Vivado:父进程不是测试进程。返回它的进程号。"""
+    code = (
+        "import subprocess, sys\n"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "print(p.pid, flush=True)\n"
+        "p.wait()\n"
+    )
+    proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    pid = int(proc.stdout.readline())
+    yield pid
+    # 虚拟环境的 python.exe 是外壳,结束它时中间那层会自己退出,最下面的也不能漏
+    sim_process.end_tree(proc.pid, 5.0, {})
+    assert pid not in sim_process._snapshot()
+    proc.communicate(timeout=10)
+
+
+@only_windows
+def test_vivado_opened_by_the_user_is_never_ended(users_vivado):
+    """记着的进程号后来分给了用户的 Vivado:它不是 MCP 启动的,不能结束。"""
+    sim_process.end_tree(users_vivado, 5.0, {})
+    assert users_vivado in sim_process._snapshot()
+
+
+@only_windows
+async def test_vivado_opened_from_a_reused_pid_is_never_ended(users_vivado, monkeypatch):
+    """用户从命令行打开 Vivado 后关了命令行,MCP 的外壳碰巧分到同一个进程号。
+
+    这时系统里用户的 Vivado 看起来像是外壳的子进程,但它启动得更早。
+    """
+    shell = await asyncio.create_subprocess_exec(
+        sys.executable, "-c", "import time; time.sleep(60)"
+    )
+    real = sim_process._snapshot
+
+    def reused():
+        found = real()
+        found[users_vivado] = (found[users_vivado][0], shell.pid)
+        return found
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sim_process, "_snapshot", reused)
+        await kill_process_tree(shell, shell.pid, timeout=10)
+    assert shell.returncode is not None
+    assert users_vivado in real()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows 用 end_tree")
 def test_children_of_other_programs_are_never_listed():
     """进程号被别的程序重新使用时,不能去结束它的子进程。"""
     assert base_session._descendants(os.getppid()) == []

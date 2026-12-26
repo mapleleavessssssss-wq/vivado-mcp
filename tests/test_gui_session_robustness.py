@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import subprocess
 import tempfile
 import threading
 import time
@@ -18,7 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from tests.test_probe_then_attach import _serve_length_prefix
+from tests.test_probe_then_attach import _serve_length_prefix, record_kills
 from vivado_mcp import server as server_module
 from vivado_mcp.analysis.warning_parser import parse_launch_scripts_output
 from vivado_mcp.server import AppContext
@@ -77,7 +76,7 @@ class FakeVivado:
 
 
 class FakeProc:
-    """假外层进程。wait 默认立刻结束,stop 不会走到真实 taskkill。"""
+    """假外层进程。wait 默认立刻结束,stop 不会走到强制结束。"""
 
     def __init__(self, hang: bool = False):
         self.pid = LAUNCHER_PID
@@ -97,13 +96,12 @@ class FakeProc:
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
-    """日志和工作目录都指到 tmp_path;taskkill 被拦下,绝不碰真实进程。"""
+    """日志和工作目录都指到 tmp_path;不会结束真实进程。"""
     temp_root = tmp_path / "temp"
     temp_root.mkdir()
     monkeypatch.setenv("VIVADO_MCP_LOG_DIR", str(tmp_path / "logs"))
     monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
-    kills: list[list[str]] = []
-    monkeypatch.setattr(subprocess, "run", lambda cmd, *a, **kw: kills.append(cmd))
+    kills = record_kills(monkeypatch)
     return SimpleNamespace(tmp=tmp_path, temp_root=temp_root, kills=kills)
 
 
@@ -282,16 +280,20 @@ class TestVivadoPid:
         real_wait_for = asyncio.wait_for
 
         async def fast_wait_for(awaitable, timeout):
-            return await real_wait_for(awaitable, min(timeout, 0.05))
+            waits_exit = getattr(awaitable, "__qualname__", "") == "FakeProc.wait"
+            try:
+                return await real_wait_for(awaitable, min(timeout, 0.05))
+            except asyncio.TimeoutError:
+                if waits_exit:
+                    proc.hang = False  # 之后的强杀立即成功
+                raise
 
         with pytest.MonkeyPatch.context() as patch:
             patch.setattr(gui_session.asyncio, "wait_for", fast_wait_for)
             await h.sess.stop()
 
         if gui_session.os.name == "nt":
-            assert env.kills and str(LAUNCHER_PID) in env.kills[0]
-            assert "/T" in env.kills[0]
-            assert str(VIVADO_PID) not in env.kills[0]
+            assert env.kills == [LAUNCHER_PID]
         else:
             assert proc.returncode == -9
 
@@ -1617,6 +1619,41 @@ class TestDeadRecordLifecycle:
         assert session_manager.dead_report("f") is not None
         assert "已退出" in await session_manager.stop_session("f")
         assert session_manager.dead_report("f") is None
+
+    @pytest.mark.parametrize(
+        "error", [asyncio.TimeoutError("没有退出"), PermissionError("拒绝访问")]
+    )
+    async def test_failed_kill_is_not_reported_as_closed(
+        self, managed, session_manager, monkeypatch, error
+    ):
+        """强制结束失败:以前只写日志,仍说已关闭并删掉记录。"""
+        h = await managed(proc=FakeProc(hang=True))
+        cwd = Path(h.sess.status_dict()["cwd"])
+        lock_file = cwd / f"vivado_pid{VIVADO_PID}.str"
+        lock_file.write_text("x")
+        real_wait_for = asyncio.wait_for
+        monkeypatch.setattr(
+            asyncio, "wait_for", lambda aw, timeout: real_wait_for(aw, min(timeout, 0.05))
+        )
+
+        async def kill(proc, *_args):
+            if error is not None:
+                raise error
+            proc.returncode = 1
+
+        monkeypatch.setattr(gui_session, "kill_process_tree", kill)
+        for _ in range(2):
+            with pytest.raises(type(error), match=str(error)):
+                await session_manager.stop_session("s")
+            assert session_manager.get("s") is h.sess
+            with pytest.raises(RuntimeError, match="再调用一次 stop_session"):
+                await h.sess.execute("puts hi", timeout=1.0)
+        assert lock_file.exists()
+
+        error = None
+        assert "已关闭" in await session_manager.stop_session("s")
+        assert session_manager.get("s") is None
+        assert not lock_file.exists(), "正常停止时仍要清理自己的文件"
 
     async def test_start_same_id_clears_record(self, managed, session_manager):
         first = await managed()
