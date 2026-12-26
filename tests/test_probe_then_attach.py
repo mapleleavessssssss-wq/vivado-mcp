@@ -449,6 +449,11 @@ class TestGuiSessionProbeThenAttach:
             def kill(self):
                 killed["flag"] = True
 
+        def end_tree(pid, _timeout, _left):
+            kill_calls.append(pid)
+            killed["flag"] = True
+
+        monkeypatch.setattr(sim_process, "end_tree", end_tree, raising=False)
         stop_proc = _StopProc()
         sess._proc = stop_proc
         sess._writer = None  # 跳过优雅 exit 的 TCP 发送

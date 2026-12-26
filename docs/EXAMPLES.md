@@ -56,7 +56,7 @@ AI:  [get_critical_warnings(run_name="impl_1")]
 
 三条错误都没有了，布线也已完成。
 
-如果上一次有严重警告（CRITICAL WARNING），可以加上 `compare_with_last=True`。工具会列出哪些已经消除、哪些是新出现的，不用自己对照两份日志。目前只比较严重警告，不比较错误。
+如果上一次有错误或严重警告（CRITICAL WARNING），可以加上 `compare_with_last=True`。工具会分别列出哪些已经消除、哪些是新出现的，不用自己对照两份日志。
 
 ## 4. 分析时序违例
 

@@ -116,7 +116,7 @@ async def _fetch_project_xdc_paths(session) -> tuple[list[str] | None, str]:
         return None, (
             f"[ERROR] 获取 XDC 文件列表失败(rc={r.return_code}):\n"
             f"{r.output}\n"
-            "提示: 需要先打开工程(run_tcl 'open_project ...')"
+            "提示: 需要先打开工程(run_tcl('open_project ...'))"
         )
 
     paths = [

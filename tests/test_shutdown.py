@@ -337,19 +337,42 @@ async def test_kill_returns_after_the_process_is_really_gone(tmp_path):
 
 
 @only_windows
-async def test_kill_ends_children_started_at_the_last_moment(tmp_path):
-    """外壳正在不停启动子进程时结束它。以前先列名单再结束,中间启动的会一直留在后台。"""
+async def test_kill_ends_children_started_at_the_last_moment(tmp_path, monkeypatch):
+    """刚列完进程,外壳又启动了一个。以前只列一次,它会一直留在后台。"""
     shell = tmp_path / "vivado.bat"
+    # 收到一行输入才启动子进程,自己再等着;两个 ping 最多运行 20 秒
     shell.write_text(
-        '@for /l %%i in (1,1,400) do @start /b "" ping -n 20 127.0.0.1 >nul\r\n'
+        "@set /p go=\r\n"
+        '@start /b "" ping -n 20 127.0.0.1 >nul\r\n'
+        "@ping -n 20 127.0.0.1 >nul\r\n"
     )
-    proc = await asyncio.create_subprocess_exec(str(shell))
-    await asyncio.sleep(0.5)
-    await kill_process_tree(proc, proc.pid, timeout=10)
-    left = [pid for pid, (_, parent) in sim_process._snapshot().items() if parent == proc.pid]
-    for pid in left:
-        os.kill(pid, signal.SIGTERM)
-    assert not left
+    proc = await asyncio.create_subprocess_exec(str(shell), stdin=subprocess.PIPE)
+    loop = asyncio.get_running_loop()
+    real, late = sim_process._snapshot, set()
+
+    def children(listing) -> set[int]:
+        return {pid for pid, (_, parent) in listing.items() if parent == proc.pid}
+
+    def snapshot():
+        listing = real()
+        if not late:  # 第一次列完才让外壳启动子进程,返回的名单里没有它
+            loop.call_soon_threadsafe(proc.stdin.write, b"go\r\n")
+            deadline = time.monotonic() + 10
+            while not late and time.monotonic() < deadline:
+                time.sleep(0.02)
+                late.update(children(real()) - children(listing))
+            assert late, "外壳没有启动子进程"
+        return listing
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(sim_process, "_snapshot", snapshot)
+            await kill_process_tree(proc, proc.pid, timeout=10)
+        assert late.isdisjoint(real())
+        assert not children(real())
+    finally:
+        if proc.returncode is None:
+            proc.kill()
 
 
 @only_windows

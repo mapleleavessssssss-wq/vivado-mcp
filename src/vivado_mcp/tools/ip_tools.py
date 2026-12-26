@@ -97,7 +97,7 @@ async def inspect_ip_params(
         return (
             f"[ERROR] 查询 IP 参数失败(rc={result.return_code}):\n"
             f"{result.output}\n"
-            "提示: 需要项目已打开(run_tcl 'open_project <path>.xpr')"
+            "提示: 需要项目已打开(run_tcl('open_project <path>.xpr'))"
         )
 
     # 解析输出

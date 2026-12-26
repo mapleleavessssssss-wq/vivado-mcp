@@ -688,7 +688,7 @@ async def generate_bitstream(
         return (
             f"[ERROR] 生成比特流失败。\n状态: {final_status}\n"
             f"进度: {final_progress}\n耗时: {final_elapsed}\n"
-            f"建议:运行 get_critical_warnings {impl_run} 查看详情。"
+            f"建议:运行 get_critical_warnings(run_name='{impl_run}') 查看详情。"
         )
 
     # 查比特流输出目录和文件,顺带看结果是否已过期

@@ -322,7 +322,8 @@ def suggest_next(info: ProjectInfo) -> Suggestion:
         reasons=[f"{synth_run}: {synth}", f"{impl_run}: {impl}"],
         actions=[
             "get_project_info()  # 看完整工程信息",
-            f"get_run_progress('{synth_run}' 或 '{impl_run}')",
+            f"get_run_progress(run_name='{synth_run}')  # 看综合",
+            f"get_run_progress(run_name='{impl_run}')  # 看实现",
         ],
     )
 

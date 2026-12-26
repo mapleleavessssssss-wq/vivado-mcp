@@ -61,7 +61,7 @@ AI:  [get_critical_warnings(run_name="impl_1")]
 
 All three errors are gone, and routing is complete.
 
-If the previous run had critical warnings, add `compare_with_last=True`. The tool then lists which ones are gone and which are new, so you don't have to compare two logs yourself. For now it compares critical warnings only, not errors.
+If the previous run had errors or critical warnings, add `compare_with_last=True`. For each kind, the tool then lists which ones are gone and which are new, so you don't have to compare two logs yourself.
 
 ## 4. Analyze a timing violation
 

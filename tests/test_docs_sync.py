@@ -122,3 +122,12 @@ def test_language_versions_have_same_structure(english):
 ])
 def test_number_of_known_messages_matches_the_code(page, text):
     assert text.format(len(_KNOWN_CATEGORIES)) in _read(page)
+
+
+@pytest.mark.parametrize(("page", "outdated"), [
+    ("docs/EXAMPLES.md", "不比较错误"),
+    ("docs/EXAMPLES.en.md", "not errors"),
+])
+def test_examples_say_errors_are_compared_too(page, outdated):
+    """compare_with_last 也会对比错误，示例里不能说不会。"""
+    assert outdated not in _read(page)
