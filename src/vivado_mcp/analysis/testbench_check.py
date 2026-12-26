@@ -14,7 +14,6 @@ Verilog / SystemVerilog 按语句结构分析。VHDL 只查自动检查和结束
 
 from __future__ import annotations
 
-import locale
 import os
 import re
 from bisect import bisect_left
@@ -26,6 +25,7 @@ from typing import NamedTuple
 
 from vivado_mcp.analysis.sim_log_parser import is_normal_end
 from vivado_mcp.analysis.verilog_quick_check import _STRING_OR_COMMENT_RE
+from vivado_mcp.text_encoding import decode_text
 
 MAX_FILE_BYTES = 1_000_000
 MAX_TOTAL_BYTES = 6_000_000
@@ -81,19 +81,6 @@ class TestbenchReport:
 # --------------------------------------------------------------------------- #
 #  读文件、去注释、拆成记号
 # --------------------------------------------------------------------------- #
-
-def _decode(raw: bytes) -> str:
-    """源文件可能是 UTF-8、系统编码或 GBK。都不对时用替换字符,只影响注释和字符串。"""
-    system = locale.getpreferredencoding(False)
-    # 英文 Windows 的 cp1252 几乎什么字节都能解出来,放在 GBK 前面会把中文变成乱码
-    order = (system, "gbk") if "中".encode(system, "ignore") else ("gbk", system)
-    for encoding in ("utf-8-sig", *order):
-        try:
-            return raw.decode(encoding)
-        except (UnicodeDecodeError, LookupError):
-            continue
-    return raw.decode("utf-8", errors="replace")
-
 
 class _Tok(NamedTuple):
     kind: str  # id / num / str / sys / mac / op
@@ -1214,7 +1201,7 @@ class _Loader:
             if size > MAX_FILE_BYTES or self.total + size > MAX_TOTAL_BYTES:
                 self._problem(f"{name} 太大({size / 1e6:.1f} MB),没有检查")
                 return ""
-            text = _decode(Path(path).read_bytes())
+            text = decode_text(Path(path).read_bytes())
         except OSError:
             self._problem(f"{name} 读不了,没有检查")
             return ""
@@ -1395,7 +1382,7 @@ def find_testbenches(paths: Iterable[str]) -> dict[str, str]:
         try:
             if not path.lower().endswith(_HDL_EXT) or os.path.getsize(path) > MAX_FILE_BYTES:
                 continue
-            text = _decode(Path(path).read_bytes())
+            text = decode_text(Path(path).read_bytes())
         except OSError:
             continue
         if path.lower().endswith(_VHDL_EXT):
@@ -1427,7 +1414,7 @@ def _supports_testbench(path: str) -> bool:
     try:
         if not path.lower().endswith(_HDL_EXT) or os.path.getsize(path) > MAX_FILE_BYTES:
             return False
-        text = _decode(Path(path).read_bytes())
+        text = decode_text(Path(path).read_bytes())
     except OSError:
         return False
     if path.lower().endswith(_VHDL_EXT):

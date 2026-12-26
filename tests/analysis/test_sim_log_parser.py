@@ -137,8 +137,9 @@ def test_no_simulate_log():
     assert not has_errors and "没有找到 simulate.log" in text
 
 
-def test_reads_system_encoding(tmp_path, monkeypatch):
-    monkeypatch.setattr("locale.getpreferredencoding", lambda *_: "gbk")
+@pytest.mark.parametrize("system", ["utf-8", "cp936", "cp1252"])  # 中文和英文 Windows
+def test_reads_system_encoding(tmp_path, monkeypatch, system):
+    monkeypatch.setattr("vivado_mcp.text_encoding.system_encoding", lambda: system)
     path = tmp_path / "simulate.log"
     path.write_bytes("Error: 数据不一致\r\n".encode("gbk") + "Error: 编码\n".encode())
     result = read_sim_log(str(path))

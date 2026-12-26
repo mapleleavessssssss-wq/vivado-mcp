@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import locale
 import os
 import re
 import shutil
@@ -16,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from vivado_mcp.text_encoding import decode_log
 from vivado_mcp.vivado.sim_process import SimProcess, list_sims
 
 SAMPLE_SECONDS = 3.0
@@ -100,12 +100,9 @@ def _tail(files: dict[Path, int]) -> str:
             raw = f.read(_LOG_TAIL_BYTES)
     except OSError:
         return ""
-    if start:  # 第一行不完整,可能从半个汉字开始
-        raw = raw.partition(b"\n")[2] or raw
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode(locale.getpreferredencoding(False), errors="replace")
+    if start and b"\n" in raw:  # 第一行不完整
+        raw, start = raw.partition(b"\n")[2], 0
+    return decode_log(raw, cut_start=start > 0, cut_end=True)
 
 
 async def sample_sims() -> list[SimSample]:

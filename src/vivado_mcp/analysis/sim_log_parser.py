@@ -8,13 +8,14 @@ VHDL 常用 severity failure 结束仿真,日志里也是 Failure:,消息写明�
 
 from __future__ import annotations
 
-import locale
 import os
 import re
 import time
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+
+from vivado_mcp.text_encoding import decode_text
 
 _MAX_MESSAGES = 20
 _MAX_SHOWN = 5
@@ -164,14 +165,6 @@ def parse_sim_log(lines: Iterable[str]) -> SimLogResult:
     return result
 
 
-def _decode(raw: bytes) -> str:
-    """中文 Windows 上日志可能是系统编码,也可能是 UTF-8。"""
-    try:
-        return raw.decode("utf-8")
-    except UnicodeDecodeError:
-        return raw.decode(locale.getpreferredencoding(False), errors="replace")
-
-
 def read_sim_log(path: str) -> SimLogResult:
     """读取并解析整份日志。文件可能很大,逐行读。
 
@@ -179,7 +172,7 @@ def read_sim_log(path: str) -> SimLogResult:
         OSError: 文件打不开。
     """
     with open(path, "rb") as f:
-        result = parse_sim_log(map(_decode, f))
+        result = parse_sim_log(map(decode_text, f))
         result.modified = os.fstat(f.fileno()).st_mtime
     result.path = path
     return result

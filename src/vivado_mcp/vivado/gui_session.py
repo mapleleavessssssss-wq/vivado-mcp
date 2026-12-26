@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import atexit
-import codecs
 import errno
 import importlib.resources
 import json
@@ -39,6 +38,7 @@ from vivado_mcp.config import (
     vivado_not_found_message,
 )
 from vivado_mcp.tcl_scripts import QUERY_CURRENT_PROJECT, QUERY_VIVADO_PROCESS
+from vivado_mcp.text_encoding import decode_log
 from vivado_mcp.vivado import win32_dialogs
 from vivado_mcp.vivado.base_session import (
     BaseSession,
@@ -53,7 +53,6 @@ from vivado_mcp.vivado.base_session import (
 from vivado_mcp.vivado.tcl_utils import (
     TclResult,
     clean_output,
-    decode_vivado_output,
     require_command,
     to_tcl_script_path,
 )
@@ -161,18 +160,7 @@ def _decode_log_bytes(raw: bytes, clipped: bool) -> str:
     窗口可能从半个多字节字符开始，文件末尾也可能仍在写入。
     先对齐编码边界，避免有效 UTF-8 因截断而整段误走系统 ANSI 回退。
     """
-    encodings = ("utf-8", "mbcs") if os.name == "nt" else ("utf-8",)
-    for encoding in encodings:
-        for skip in range(min(4, len(raw)) if clipped else 1):
-            decoder = codecs.getincrementaldecoder(encoding)()
-            try:
-                decoder.decode(raw[skip:], final=False)
-            except UnicodeDecodeError:
-                continue
-            pending, _ = decoder.getstate()
-            aligned = raw[skip:len(raw) - len(pending)]
-            return decode_vivado_output(aligned)
-    return decode_vivado_output(raw)
+    return decode_log(raw, cut_start=clipped, cut_end=True)
 
 
 def _tail_text_file(path: Path | None, max_chars: int = 4000) -> str:
@@ -213,7 +201,7 @@ def _read_log_delta(path: Path, offset: int, max_chars: int) -> tuple[str, int, 
         start = max(offset, size - max_bytes)
         handle.seek(start)
         raw = handle.read(size - start)
-    text = _decode_log_bytes(raw, start > 0)
+    text = _decode_log_bytes(raw, start > offset)
     truncated = start > offset or len(text) > max_chars
     return text[-max_chars:].strip(), total, truncated
 

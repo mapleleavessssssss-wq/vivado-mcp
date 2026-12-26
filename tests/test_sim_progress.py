@@ -181,9 +181,10 @@ async def test_verdicts_do_not_claim_more_than_was_seen(sims, tmp_path):
     assert "窗口" in text  # $finish 弹窗没有关时,run 也不会返回
 
 
-async def test_chinese_log_is_readable(sims, tmp_path, monkeypatch):
-    """中文 Windows 上,GBK 源文件里的 $display 按 GBK 写进日志。"""
-    monkeypatch.setattr(sim_progress.locale, "getpreferredencoding", lambda _do=True: "gbk")
+@pytest.mark.parametrize("system", ["utf-8", "cp936", "cp1252"])  # 中文和英文 Windows
+async def test_chinese_log_is_readable(sims, tmp_path, monkeypatch, system):
+    """GBK 源文件里的 $display 按 GBK 写进日志,和系统语言无关。"""
+    monkeypatch.setattr("vivado_mcp.text_encoding.system_encoding", lambda: system)
     log = tmp_path / "simulate.log"
     _run(sims, _process(tmp_path), cpu=2.0)
     log.write_bytes("开始测试\n".encode("gbk"))
@@ -191,6 +192,14 @@ async def test_chinese_log_is_readable(sims, tmp_path, monkeypatch):
     # 从中间开始读,第一个字可能只剩半个,不能因此把整段当成别的编码
     log.write_bytes(("测" * 20000 + "\n第二行\n").encode())
     assert "第二行" in await _check()
+    # 只有一行时也一样;末尾的字可能还没有写完
+    log.write_bytes(("测" * 20000).encode() + "试".encode()[:2])
+    text = await _check()
+    assert "测测测" in text and "娴" not in text
+    # 同一份日志里可能有两种编码
+    log.write_bytes("第一行\n".encode() + "第二行\n".encode("gbk"))
+    text = await _check()
+    assert "第一行" in text and "第二行" in text
 
 
 async def test_folder_name_that_is_not_utf8(sims, monkeypatch):

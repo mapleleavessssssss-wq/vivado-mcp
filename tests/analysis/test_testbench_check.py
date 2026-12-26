@@ -364,7 +364,7 @@ def test_no_files():
 @pytest.mark.parametrize("system", ["utf-8", "cp936", "cp1252"])  # 中文和英文 Windows
 @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "gbk"])
 def test_encodings(tmp_path, monkeypatch, encoding, system):
-    monkeypatch.setattr("locale.getpreferredencoding", lambda *_: system)
+    monkeypatch.setattr("vivado_mcp.text_encoding.system_encoding", lambda: system)
     path = tmp_path / "tb.v"
     path.write_bytes(
         "module tb; // 测试\ninitial begin #1; if (q !== 1) $display(\"结果错误\"); end\nendmodule"
