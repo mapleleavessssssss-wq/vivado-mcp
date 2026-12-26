@@ -784,6 +784,13 @@ class TestFormatBatStepsSection:
         assert "/x/compile.bat" in out
         assert "/x/elaborate.bat" in out
 
+    def test_only_skipped_steps_is_not_success(self):
+        """只有 simulate 脚本时一步都没有运行,不能说全部正常退出。"""
+        results = [BatStepResult("simulate", "/x/simulate.bat", -1, "", "skipped")]
+        out = format_bat_steps_section(results, "already_present", "/x")
+        assert "正常退出" not in out
+        assert "没有运行任何编译步骤" in out
+
     def test_compile_failure_shows_stderr_and_real_error_hint(self):
         results = [
             BatStepResult(

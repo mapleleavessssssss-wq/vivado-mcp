@@ -670,7 +670,8 @@ def format_bat_steps_section(
         lines.append("未跑任何 .bat / .sh —— 可能 fileset 不对、目录缺失或脚本没生成。")
         return "\n".join(lines)
 
-    all_ok = all(r.returncode == 0 for r in results if r.returncode != -1)
+    ran = [r for r in results if r.returncode != -1]
+    all_ok = all(r.returncode == 0 for r in ran)
     failing = next((r for r in results if r.returncode > 0), None)
     # -4:Vivado session 内 Tcl exec 的子进程未正常退出(POSIX spawn 失败 /
     # CHILDKILLED 被杀)—— fallback 自己也被拦,是杀软场景的强信号
@@ -683,7 +684,7 @@ def format_bat_steps_section(
         elif r.returncode == -2:
             lines.append("  ✗ 超时(子进程未在限定时间内结束)")
         elif r.returncode == -3:
-            lines.append(f"  ✗ spawn 失败: {r.stderr_tail}")
+            lines.append(f"  ✗ 没有运行成功: {r.stderr_tail}")
         elif r.returncode == -4:
             # 子进程被杀前的部分输出正是判别证据,与 rc>0 分支一致全量展示
             lines.append("  ✗ Tcl exec 子进程未正常退出(spawn 失败或被外部终止)")
@@ -703,7 +704,9 @@ def format_bat_steps_section(
                     lines.append(f"    | {ln}")
         lines.append("")
 
-    if failing:
+    if not ran:
+        lines.append("⚠ 没有运行任何编译步骤,所以还不知道仿真失败的原因。")
+    elif failing:
         lines.append(
             f"⚠ {failing.step} 步骤 returncode={failing.returncode},真错很可能就在这一步的 stderr。"
         )

@@ -109,6 +109,12 @@ async def get_io_report(
                 "请先运行 run_synthesis 或 run_implementation。"
             )
         io_report = parse_report_io(result.output)
+        if not io_report.ports:
+            return (
+                "[DEGRADED] 没有从 IO 报告里读出任何端口,不能当成端口都没有问题。"
+                "可能是当前设计没有端口,也可能是这个 Vivado 版本的报告格式不同。"
+                '请用 run_tcl("report_io -return_string") 查看原始报告。'
+            )
         return json.dumps(io_report.to_dict(), ensure_ascii=False, indent=2)
     except Exception as e:
         return f"[ERROR] 获取 IO 报告失败: {e}"

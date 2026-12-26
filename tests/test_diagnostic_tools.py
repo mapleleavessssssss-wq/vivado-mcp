@@ -1520,6 +1520,21 @@ class TestGetIoReport:
         assert data["gt_ports"] == 16
         assert data["gpio_ports"] == 4
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("text", ["", "| Pin | Net |\n| W5  | clk |"])
+    async def test_unreadable_report_is_not_zero_ports(self, text):
+        """读不出端口时要说明,不能回答“0 个端口、0 个未分配”。"""
+        from vivado_mcp.tools.report_tools import get_io_report
+
+        session = AsyncMock()
+        session.execute = AsyncMock(return_value=_make_tcl_result(text))
+        with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
+            result = await get_io_report(session_id="default", ctx=_mock_context(session))
+
+        assert result.startswith("[DEGRADED]")
+        assert "unplaced_ports" not in result
+        assert "report_io -return_string" in result
+
 
 # ====================================================================== #
 #  get_timing_report 测试
@@ -2152,6 +2167,75 @@ class TestSimDiagnose:
         assert session.execute.call_count == 3
 
 
+class _TclSession:
+    """用真正的 Tcl 执行脚本;Vivado 命令是假的,工程里有 tb_uart 仿真集和 impl_1。"""
+
+    session_id = "default"
+
+    def __init__(self, project_dir: Path):
+        tkinter = pytest.importorskip("tkinter")
+        self.tcl = tkinter.Tcl()
+        self.lines: list[str] = []
+        self.tcl.createcommand("puts", lambda *a: self.lines.append(a[-1]))
+        self.tcl.eval(f"""
+            proc current_project {{}} {{ return proj }}
+            proc get_runs {{args}} {{ return "" }}
+            proc get_filesets {{args}} {{
+                set n [lindex $args end]
+                expr {{$n in {{tb_uart sources_1}} ? $n : ""}}
+            }}
+            proc get_property {{name object}} {{
+                if {{$object eq ""}} {{ error "'get_property' expects at least one object." }}
+                switch $name {{
+                    DIRECTORY {{ return {{{project_dir.as_posix()}}} }}
+                    NAME {{ return $object }}
+                    FILESET_TYPE {{
+                        return [expr {{$object eq "tb_uart" ? "SimulationSrcs" : "DesignSrcs"}}]
+                    }}
+                    TARGET_SIMULATOR {{ return XSim }}
+                }}
+                error "unknown property $name"
+            }}
+        """)
+
+    async def execute(self, command: str, timeout: float = 0) -> TclResult:
+        self.lines.clear()
+        try:
+            self.tcl.eval(command)
+        except Exception as e:
+            return TclResult(output=str(e), return_code=1, is_error=True)
+        return TclResult(output="\n".join(self.lines), return_code=0, is_error=False)
+
+
+class TestRenamedSimFileset:
+    """仿真集可以叫任何名字,不一定以 sim_ 开头。"""
+
+    async def _run(self, tmp_path, name: str) -> str:
+        from vivado_mcp.tools.diagnostic_tools import get_critical_warnings
+
+        session = _TclSession(tmp_path)
+        with patch("vivado_mcp.tools.diagnostic_tools._require_session", return_value=session):
+            return await get_critical_warnings(run_name=name, ctx=_mock_context(session))
+
+    async def test_renamed_fileset_gets_simulation_diagnosis(self, tmp_path):
+        xsim = tmp_path / "proj.sim" / "tb_uart" / "behav" / "xsim"
+        xsim.mkdir(parents=True)
+        (xsim / "simulate.log").write_text(
+            "run 1us\nError: tx mismatch\nTime: 40 ns  Iteration: 0\n", encoding="utf-8")
+        result = await self._run(tmp_path, "tb_uart")
+        assert "=== 仿真诊断: tb_uart ===" in result
+        assert "tx mismatch" in result
+        assert "读取警告计数失败" not in result
+
+    @pytest.mark.parametrize("name", ["tb_uatr", "sources_1"])
+    async def test_unknown_name_explains_both_kinds(self, tmp_path, name):
+        result = await self._run(tmp_path, name)
+        assert result.startswith("[ERROR]")
+        assert "仿真诊断" not in result
+        assert "run_tcl('get_runs')" in result
+        assert "run_tcl('get_filesets')" in result
+
+
 def _bat_run_ok(out_lines: list[str]) -> str:
     """构造 RUN_BAT_STEP 协议:rc=0 + body 行。"""
     body = "\n".join(f"VMCP_BAT_RUN_LINE:{ln}" for ln in out_lines)
@@ -2280,6 +2364,32 @@ class TestSimBatFallback:
         # elaborate 被跳过:4 次 execute(TAIL + TARGET_SIM + GLOB + compile)
         assert session.execute.call_count == 4
         assert "前一步失败,跳过" in result
+
+    @pytest.mark.asyncio
+    async def test_step_without_result_is_not_success(self):
+        """这一步的 Tcl 自己报错、没有返回退出码时,不能当成跳过,更不能说全部正常退出。"""
+        from vivado_mcp.tools.diagnostic_tools import _run_sim_bat_fallback
+
+        xsim = "C:/proj/proj.sim/sim_1/behav/xsim"
+        error = f'couldn\'t change working directory to "{xsim}": permission denied'
+        session = AsyncMock()
+        session.execute = AsyncMock(side_effect=[
+            _make_tcl_result(
+                "VMCP_BAT:sim_dir=C:/proj/proj.sim/sim_1\n"
+                "VMCP_BAT:scripts_only=already_present\n"
+                f"VMCP_BAT_FILE:compile|bat|{xsim}/compile.bat\n"
+                f"VMCP_BAT_FILE:elaborate|bat|{xsim}/elaborate.bat\n"
+                "VMCP_BAT_DONE\n"
+            ),
+            TclResult(output=error, return_code=1, is_error=True),
+        ])
+
+        result = await _run_sim_bat_fallback(session, "sim_1", 50)
+
+        assert "正常退出" not in result
+        assert error in result  # 要能看到真正的原因
+        assert "前一步失败,跳过" in result
+        assert session.execute.call_count == 2
 
     @pytest.mark.asyncio
     async def test_compile_step_failure_surfaces_stderr(self):

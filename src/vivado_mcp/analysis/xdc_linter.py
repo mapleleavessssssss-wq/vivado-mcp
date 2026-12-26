@@ -7,17 +7,19 @@ NSTD-1/UCIO-1 之类的问题。检查维度:
 2. 漏 IOSTANDARD:有 PACKAGE_PIN 但没配 IOSTANDARD(触发 NSTD-1);
    存在无法静态展开的 IOSTANDARD 语句时只提示"无法确认"
 3. 重复约束:同一 port 被多次赋同属性(后者覆盖前者)
-4. create_clock 缺少 -period
+4. create_clock 缺少 -period,或者 -period 的值写错(0、负数、漏写)
 5. set_property 语法明显错误(空引脚名等)
 6. 编码降级提示:文件既非 UTF-8 也非 GBK 时按替换符降级解码,检查结果可能不完整
 7. 行尾注释前缺分号:Tcl 会把 # 当成命令参数,这条约束可能不会生效
 8. 没看懂的引脚语句(变量、foreach 循环等):列出行号,说明这几行没有检查
+9. 端口的属性名像是拼错了:只提醒,不算错误
 
 所有检查基于原始 XDC 文件文本,不依赖 Vivado Tcl 解析器。
 """
 
 from __future__ import annotations
 
+import difflib
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -72,6 +74,7 @@ class LintReport:
     """lint 总报告。"""
     issues: list[LintIssue] = field(default_factory=list)
     files_checked: list[str] = field(default_factory=list)
+    constraint_count: int = 0  # 找到的引脚和时钟约束条数;为 0 时没有问题也不能算通过
 
     @property
     def errors(self) -> list[LintIssue]:
@@ -92,7 +95,7 @@ class LintReport:
 
 
 # -dict 内部 IOSTANDARD 值
-_DICT_IOSTD_RE = re.compile(r"IOSTANDARD\s+(\S+)", re.IGNORECASE)
+_DICT_IOSTD_RE = re.compile(r"\bIOSTANDARD\s+(\S+)", re.IGNORECASE)
 # 传统语法的 IOSTANDARD 设置,端口可以是单个名字、{a b c} 或 [list a b c]
 _TRAD_IOSTD_RE = re.compile(
     r"set_property\s+IOSTANDARD\s+(\S+)\s+\[\s*get_ports\s+(?:-(?:quiet|verbose)\s+)*"
@@ -110,6 +113,54 @@ _OPAQUE_PROPERTY_RE = re.compile(
 )
 # create_clock 检测(含 -period 则合法)
 _CREATE_CLOCK_RE = re.compile(r"create_clock\b(.*)", re.IGNORECASE)
+
+
+# -period 的值:带括号或引号的整段,或者一个词
+_PERIOD_RE = re.compile(
+    r'(?<!\S)-period(?!\S)\s*(\{[^{}]*\}|"[^"]*"|\[\s*\w*|[^\s;]+)?', re.IGNORECASE
+)
+
+# set_property 设置端口属性:一个属性,或者 -dict 里成对的属性和值
+_PORT_PROPERTY_RE = re.compile(
+    r"\bset_property\s+(?:-dict\s+\{(?P<dict>[^{}]*)\}"
+    r"|(?P<name>[A-Za-z][\w-]*)\s+(?:\{[^{}]*\}|\"[^\"]*\"|[^\s{}\[\]]+))\s*\[\s*get_ports\b",
+    re.IGNORECASE,
+)
+# 只和这几个常用属性比较。端口合法的属性很多,也可以自己建,名字不认识不等于写错
+_COMMON_PORT_PROPERTIES = (
+    "PACKAGE_PIN", "IOSTANDARD", "PULLUP", "PULLDOWN", "DIFF_TERM", "DRIVE", "SLEW",
+)
+
+
+def _bad_period(command: str) -> str:
+    """-period 的值肯定不对时返回原因。变量和 [expr ...] 算不出来,不判断。"""
+    for m in _PERIOD_RE.finditer(command):
+        value = (m[1] or "").strip('{}" \t')
+        if re.fullmatch(r"-[A-Za-z]\w*|\[\s*get_(?:ports|pins|nets|cells|clocks)|", value):
+            return "-period 后面漏写了周期"
+        try:
+            if float(value) <= 0:
+                return f"时钟周期必须大于 0,现在写的是 {value}"
+        except ValueError:
+            continue
+    return ""
+
+
+def _misspelled_properties(line: str) -> list[tuple[str, str]]:
+    """找出像是拼错的端口属性名,返回 [(写的名字, 可能想写的名字)]。"""
+    names: list[str] = []
+    for m in _PORT_PROPERTY_RE.finditer(line):
+        names += [m["name"]] if m["name"] else re.findall(r'"[^"]*"|\S+', m["dict"])[::2]
+    found = []
+    # 写对了,或者是用下划线加了前后缀的自建属性,例如 PACKAGE_PIN_2
+    known = rf"(?:\w+_)?(?:{'|'.join(_COMMON_PORT_PROPERTIES)})(?:_\w+)?"
+    for name in dict.fromkeys(names):
+        if re.fullmatch(known, name, re.IGNORECASE):
+            continue
+        close = difflib.get_close_matches(name.upper(), _COMMON_PORT_PROPERTIES, 1, 0.85)
+        if close:
+            found.append((name, close[0]))
+    return found
 
 
 def _split_ports(port: str) -> list[str]:
@@ -151,6 +202,7 @@ def _parse_constraints_with_iostd(path: Path) -> tuple[
     list[tuple[int, str]],                     # (line, raw) create_clock 行
     list[int],                                 # 设置了 IOSTANDARD 但目标端口无法静态展开的行
     list[int],                                 # 没看懂的引脚语句所在行
+    list[tuple[int, str, str]],                # (line, 写的名字, 可能想写的名字) 像拼错的属性
     str | None,                                # 探测到的编码,None = 降级解码(替换符)
 ]:
     """扫描 XDC 文件,返回结构化结果 + 编码探测结果。
@@ -160,6 +212,7 @@ def _parse_constraints_with_iostd(path: Path) -> tuple[
     - create_clock 语句
     - 无法静态展开目标端口的 IOSTANDARD 语句行号
     - 没看懂的引脚语句行号(这些行没有参与检查)
+    - 像是拼错的属性名。其余检查按想写的名字继续,否则会再报一次缺少电平标准
     - 编码名(None 表示走了替换符降级解码,文本可能不完整)
     """
     text, encoding = _read_xdc_text(path)
@@ -168,6 +221,7 @@ def _parse_constraints_with_iostd(path: Path) -> tuple[
     create_clock_lines: list[tuple[int, str]] = []
     unresolved_iostd: list[int] = []
     unchecked_pins: list[int] = []
+    typos: list[tuple[int, str, str]] = []
 
     # 先折叠跨行命令,否则续行 create_clock / 跨行 -dict 全部不可见
     for lineno, _, raw_line in _logical_lines(text):
@@ -175,6 +229,9 @@ def _parse_constraints_with_iostd(path: Path) -> tuple[
         line = _normalize_command(command)
         if not line.strip():
             continue
+        for written, meant in _misspelled_properties(line):
+            typos.append((lineno, written, meant))
+            line = re.sub(rf"(?<![\w-]){re.escape(written)}(?![\w-])", meant, line)
         iostd_seen = 0
         iostd_before = len(iostd_constraints)
 
@@ -218,7 +275,7 @@ def _parse_constraints_with_iostd(path: Path) -> tuple[
 
     return (
         pin_constraints, iostd_constraints, create_clock_lines,
-        unresolved_iostd, unchecked_pins, encoding,
+        unresolved_iostd, unchecked_pins, typos, encoding,
     )
 
 
@@ -256,7 +313,7 @@ def lint_xdc_file(
     issues: list[LintIssue] = []
     source_file = str(path_obj)
 
-    pin_cs, iostd_cs, create_clock_lines, unresolved, unchecked, encoding = (
+    pin_cs, iostd_cs, create_clock_lines, unresolved, unchecked, typos, encoding = (
         _parse_constraints_with_iostd(path_obj)
     )
     if known_unresolved is None:
@@ -390,8 +447,29 @@ def lint_xdc_file(
                 port=port,
             ))
 
-    # 规则 4: create_clock 缺 -period
+    # 规则 7: 属性名像是拼错。不能肯定,所以只提醒
+    for (lineno, written, meant) in typos:
+        issues.append(LintIssue(
+            severity="warning",
+            rule="PROPERTY_TYPO",
+            message=(
+                f"属性名 {written} 像是 {meant} 写错了,Vivado 不会按 {meant} 处理。"
+                "如果是你自己建的属性,可以忽略"
+            ),
+            file=source_file,
+            line=lineno,
+        ))
+
+    # 规则 4: create_clock 缺 -period,或者值不对
     for (lineno, raw) in create_clock_lines:
+        if reason := _bad_period(raw):
+            issues.append(LintIssue(
+                severity="error",
+                rule="CLOCK_BAD_PERIOD",
+                message=f"{reason}: {raw}",
+                file=source_file,
+                line=lineno,
+            ))
         if "-period" not in raw.lower():
             issues.append(LintIssue(
                 severity="error",
@@ -418,7 +496,8 @@ def lint_xdc_files(paths: list[str | Path]) -> LintReport:
     for p in paths:
         path_obj = Path(p)
         if path_obj.is_file():
-            pin_cs, iostd_cs, _, unresolved, _, _ = _parse_constraints_with_iostd(path_obj)
+            pin_cs, iostd_cs, clocks, unresolved, *_ = _parse_constraints_with_iostd(path_obj)
+            report.constraint_count += len(pin_cs) + len(clocks)
             global_iostd_ports.update(port for (_, port, _) in iostd_cs)
             global_unresolved.extend(f"{path_obj.name}:{lineno}" for lineno in unresolved)
             # 收集 pin 供跨文件冲突检查
@@ -463,6 +542,18 @@ def lint_xdc_files(paths: list[str | Path]) -> LintReport:
 def format_lint_report(report: LintReport) -> str:
     """格式化 lint 报告为中文文本。"""
     lines: list[str] = []
+
+    if not report.issues and not report.constraint_count:
+        # 整份板卡 XDC 都还是注释、属性名拼错时都会走到这里
+        lines.append("=== XDC 静态检查: 没有可检查的约束 ===")
+        lines.append(
+            f"检查了 {len(report.files_checked)} 个文件,没有找到引脚或时钟约束,不能算通过。"
+        )
+        lines.append(
+            "如果这些文件里应该有,请检查需要的行是不是还在注释里(行首有 #),"
+            "以及 PACKAGE_PIN 等属性名有没有写错。"
+        )
+        return "\n".join(lines)
 
     if not report.issues:
         lines.append("=== XDC 静态检查: PASS ===")

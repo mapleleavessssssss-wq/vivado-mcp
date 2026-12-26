@@ -82,7 +82,7 @@ _DICT_RE = re.compile(
 )
 
 # 从 -dict 内部提取 PACKAGE_PIN 值
-_DICT_PIN_KEY_RE = re.compile(r"PACKAGE_PIN\s+(\S+)", re.IGNORECASE)
+_DICT_PIN_KEY_RE = re.compile(r"\bPACKAGE_PIN\s+(\S+)", re.IGNORECASE)
 
 
 def _read_xdc_text(path: str | Path) -> tuple[str, str | None]:

@@ -61,6 +61,7 @@ from vivado_mcp.tcl_scripts import (
     EXTRACT_ERRORS,
     LAUNCH_SCRIPTS_AND_GLOB,
     LIST_PROJECT_XDC_FILES,
+    QUERY_IS_SIM_FILESET,
     QUERY_SIM_SOURCES,
     QUERY_TARGET_SIMULATOR,
     QUERY_TESTBENCH_FILES,
@@ -278,6 +279,9 @@ async def _run_sim_bat_fallback(session, run_name: str, tail_n: int) -> str:
             continue
 
         rc, output = parse_bat_run_output(r.output)
+        if rc == -1:
+            # Tcl 自己报错时没有退出码。-1 在结果里表示跳过,这里要算失败
+            rc, output = -3, r.output.strip() or "Vivado 没有返回这一步的结果"
         body_lines = output.splitlines()
         tail = "\n".join(body_lines[-tail_n:])
         results.append(
@@ -326,6 +330,16 @@ async def _summarize_simulation(
     m = re.search(r"^VMCP_SIM_SRC:(\d+)\|(.+)$", raw, re.M)
     newest = (float(m[1]), m[2].strip()) if m else None
     return format_sim_result(latest, results, newest, testbench)
+
+
+async def _is_sim_fileset(session, name: str) -> bool:
+    """名字是不是一个仿真集。查询失败时按不是处理,调用方会给出原来的报错。"""
+    try:
+        r = await session.execute(QUERY_IS_SIM_FILESET.format(name=name), timeout=15.0)
+    except Exception as e:
+        logger.warning("查询 %s 是不是仿真集失败: %s", name, e)
+        return False
+    return not r.is_error and "VMCP_SIM_FILESET:1" in r.output
 
 
 async def _diagnose_sim_run(session, run_name: str, tail_n: int) -> str:
@@ -503,7 +517,7 @@ async def get_critical_warnings(
        自动 tail ``runme.log`` 最后 N 行扫非标错误关键词(TclStackFree / segfault /
        FATAL 等不带 ERROR: 前缀的内部异常),解决"messageDb 显示干净但 run 实际
        崩了"的盲区。
-    2. ``sim_*`` simulation fileset:改去 tail ``<proj>.sim/<sim_fs>/`` 下
+    2. 仿真集(``sim_1`` 或自己起的名字):改去 tail ``<proj>.sim/<sim_fs>/`` 下
        行为、综合后、实现后仿真的 ``xsim/*.log``,标明仿真类型和修改时间
        (Vivado launch_simulation 的真错误位置,**不在** runme.log),扫非标
        关键词,自动暴露 xvlog 未找到等子进程错误。最近一次仿真会读完整份日志,
@@ -520,7 +534,7 @@ async def get_critical_warnings(
 
     Args:
         run_name: run / fileset 名称(如 ``synth_1`` / ``impl_1`` / ``sim_1``),
-            默认 ``impl_1``。``sim_*`` 走 simulation 日志诊断路径。
+            默认 ``impl_1``。仿真集走 simulation 日志诊断路径。
         compare_with_last: True 时追加一段与上一次运行的对比(仅对综合/实现有效)。
         tail_n: 非标错误扫描时每个日志 tail 的末尾行数,默认 50,范围 1~500。
             仿真模式适用于每个 xsim 子日志。
@@ -556,10 +570,13 @@ async def get_critical_warnings(
     # Tcl 报错(run 不存在/无工程打开)时透传原始错误,不要落进 -1 分支
     # 误报"未找到 runme.log"——那会把 AI 引向"去跑 run"而不是"先开工程"
     if count_result.is_error:
+        if await _is_sim_fileset(session, run_name):
+            return await _diagnose_sim_run(session, run_name, tail_n)
         return (
             f"[ERROR] 读取警告计数失败(rc={count_result.return_code}):\n"
             f"{count_result.output[:200]}\n"
-            "提示: 请确认工程已打开且 run 名正确(run_tcl 'get_runs' 可列出)。"
+            f"提示: 请确认工程已打开,并且 {run_name} 这个名字没有写错。"
+            "综合和实现的名字用 run_tcl('get_runs') 列出,仿真集用 run_tcl('get_filesets') 列出。"
         )
 
     errors, cw_count, w_count = parse_diag_counts(count_result.output)

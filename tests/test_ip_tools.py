@@ -96,6 +96,25 @@ class TestCompareXci:
         assert "完全相同" in result
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("empty_side", ["A", "B", "AB"])
+    async def test_no_parameters_is_not_identical(self, tmp_path, empty_side):
+        """没读出参数时不能说完全相同,也不能把另一个文件的参数都列成差异。"""
+        from vivado_mcp.tools.ip_tools import compare_xci
+
+        empty = tmp_path / "empty.xci"
+        empty.write_text('{"ip_inst": {}}', encoding="utf-8")
+        good = _FIXTURES / "sample_a.xci"
+        result = await compare_xci(
+            file_a=str(empty if "A" in empty_side else good),
+            file_b=str(empty if "B" in empty_side else good),
+            ctx=_mock_context(),
+        )
+
+        assert result.startswith("[ERROR]")
+        assert f"文件 {empty_side[0]} 里没有读出任何参数" in result
+        assert "相同" not in result
+
+    @pytest.mark.asyncio
     async def test_file_not_found(self):
         """文件不存在时返回错误。"""
         from vivado_mcp.tools.ip_tools import compare_xci

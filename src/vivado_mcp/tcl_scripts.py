@@ -910,8 +910,17 @@ puts "VMCP_TAIL_DONE"
 """
 
 
+# 判断一个名字是不是仿真集:仿真集可以改名,不一定以 sim_ 开头。占位符 {name}。
+QUERY_IS_SIM_FILESET = """\
+set __fs [get_filesets -quiet {name}]
+if {{$__fs ne "" && [get_property FILESET_TYPE $__fs] eq "SimulationSrcs"}} {{
+    puts "VMCP_SIM_FILESET:1"
+}}
+"""
+
+
 # --------------------------------------------------------------------------- #
-#  Tail simulation fileset (sim_*) 下所有 xsim 子日志
+#  Tail simulation fileset (仿真集) 下所有 xsim 子日志
 #  Vivado launch_simulation 走 .bat/.sh 子进程调 xvlog/xelab/xsim,真错误在
 #  <proj>.sim/<sim_fs>/<phase>/xsim/*.log,不进 runme.log。<phase> 是 behav,
 #  或 synth/func、synth/timing、impl/func、impl/timing(多一层)。

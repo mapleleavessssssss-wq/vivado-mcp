@@ -472,6 +472,132 @@ def test_missing_brace_does_not_hide_following_lines(tmp_path):
 
 
 @pytest.mark.parametrize("text", [
+    "",
+    "#set_property -dict {PACKAGE_PIN E3 IOSTANDARD LVCMOS33} [get_ports clk]\n",  # 忘了取消注释
+    'NET "clk" LOC = "E3";\n',  # ISE 的 UCF 语法
+])
+def test_nothing_to_check_is_not_a_pass(tmp_path, text):
+    """一条引脚和时钟约束都没找到时不能说通过。不算问题:hook 不能因此报错。"""
+    xdc = tmp_path / "n.xdc"
+    xdc.write_text(text, encoding="utf-8")
+    report = lint_xdc_files([xdc])
+    assert report.issues == []
+    out = format_lint_report(report)
+    assert "PASS" not in out
+    assert "无问题" not in out
+    assert "没有找到引脚或时钟约束" in out
+
+
+GOOD_PIN = "set_property -dict {PACKAGE_PIN W5 IOSTANDARD LVCMOS33} [get_ports clk]\n"
+
+
+@pytest.mark.parametrize("statement,meant", [
+    ("set_property -dict {PACKGE_PIN E3 IOSTANDARD LVCMOS33} [get_ports led]\n", "PACKAGE_PIN"),
+    ("set_property PACKAGEPIN E3 [get_ports {led[0]}]\n"
+     "set_property IOSTANDARD LVCMOS33 [get_ports {led[0]}]\n", "PACKAGE_PIN"),
+    ("set_property -dict {PACKAGE_PIN E3 IO_STANDARD LVCMOS18} [get_ports led]\n", "IOSTANDARD"),
+    ("set_property PACKAGE_PIN E3 [get_ports led]\n"
+     "set_property iostandrad LVCMOS18 [get_ports led]\n", "IOSTANDARD"),
+    ("set_property PULUP true [get_ports clk]\n", "PULLUP"),
+])
+def test_misspelled_property_is_a_reminder(tmp_path, statement, meant):
+    """属性名像是拼错时提醒,不算错误;以前只要有别的正常约束就报 PASS。"""
+    xdc = tmp_path / "typo.xdc"
+    xdc.write_text(GOOD_PIN + statement, encoding="utf-8")
+    report = lint_xdc_files([xdc])
+    # 只提醒这一件事:再报缺少 IOSTANDARD 的话,自动修复会写入和本意不同的电平
+    assert [(i.rule, i.severity) for i in report.issues] == [("PROPERTY_TYPO", "warning")]
+    assert meant in report.issues[0].message
+    assert report.issues[0].line == 2 + (meant == "IOSTANDARD" and statement.count("\n") == 2)
+    assert "PASS" not in format_lint_report(report)
+
+
+def test_misspelled_pin_still_takes_part_in_conflict_check(tmp_path):
+    xdc = tmp_path / "typo.xdc"
+    xdc.write_text(GOOD_PIN + GOOD_PIN.replace("PACKAGE_PIN", "PACKGE_PIN").replace("clk", "led"),
+                   encoding="utf-8")
+    assert {i.rule for i in lint_xdc_file(xdc)} == {"PROPERTY_TYPO", "PIN_CONFLICT"}
+
+
+@pytest.mark.parametrize("name", [
+    # 端口上合法的属性(UG912),包括少见的;还有用户自己用 create_property 建的
+    "BUFFER_TYPE", "CLOCK_BUFFER_TYPE", "DCI_CASCADE", "DIFF_TERM", "DIFF_TERM_ADV", "DIRECTION",
+    "DQS_BIAS", "DRIVE", "DRIVE_STRENGTH", "EQUALIZATION", "IBUF_LOW_PWR", "IN_TERM", "IOB",
+    "IOB_TRI_REG", "IO_BUFFER_TYPE", "KEEP", "KEEPER", "LVDS_PRE_EMPHASIS", "MARK_DEBUG",
+    "MAX_FANOUT", "ODT", "OFFCHIP_TERM", "OUTPUT_IMPEDANCE", "PIO_DIRECTION", "PRE_EMPHASIS",
+    "PULLDOWN", "PULLTYPE", "PULLUP", "SLEW", "SLEW_ADV", "UNAVAILABLE_DURING_CALIBRATION", "VREF",
+    "pulltype", "MY_BOARD_NOTE", "PIN_NAME",
+    "PACKAGE_PIN_2", "X_PACKAGE_PIN", "OLD_PACKAGE_PIN_REV_B", "IOSTANDARD_2", "MY_IOSTANDARD",
+    "PULLUP_2", "my_pulldown",
+])
+def test_rare_but_valid_properties_are_not_reported(tmp_path, name):
+    xdc = tmp_path / "rare.xdc"
+    xdc.write_text(
+        GOOD_PIN + f"set_property {name} V [get_ports clk]\n"
+        f"set_property -quiet -dict {{{name} V SLEW FAST}} [get_ports clk]\n", encoding="utf-8")
+    assert lint_xdc_files([xdc]).issues == []
+
+
+@pytest.mark.parametrize("name", ["PACKAGE_PIN_2", "X_PACKAGE_PIN"])
+def test_own_property_named_after_a_pin_is_not_a_pin(tmp_path, name):
+    """自建属性的值和别的端口的引脚相同,不是引脚冲突。"""
+    xdc = tmp_path / "own.xdc"
+    xdc.write_text(
+        GOOD_PIN + GOOD_PIN.replace("W5", "U16").replace("clk", "a")
+        + f"set_property {name} W5 [get_ports a]\n"
+        f"set_property -dict {{{name} W5}} [get_ports a]\n", encoding="utf-8")
+    assert lint_xdc_files([xdc]).issues == []
+
+
+def test_own_property_named_after_iostandard_does_not_count_as_one(tmp_path):
+    xdc = tmp_path / "own.xdc"
+    xdc.write_text("set_property -dict {PACKAGE_PIN W5 MY_IOSTANDARD LVCMOS18} [get_ports a]\n",
+                   encoding="utf-8")
+    assert [i.rule for i in lint_xdc_file(xdc)] == ["MISSING_IOSTANDARD"]
+
+
+def test_other_objects_are_not_checked_for_misspelled_properties(tmp_path):
+    xdc = tmp_path / "cells.xdc"
+    xdc.write_text(GOOD_PIN + "set_property PACKAGE_PINS 1 [get_cells u0]\n", encoding="utf-8")
+    assert lint_xdc_files([xdc]).issues == []
+
+
+@pytest.mark.parametrize("options", [
+    "-period 0 [get_ports clk]", "-period 0.000 -name c [get_ports clk]",
+    "-period -10 [get_ports clk]", "-period {0} [get_ports clk]",
+    "-period [get_ports clk]", "-period -name c [get_ports clk]",
+    "-name c [get_ports clk] -period", "-period {} [get_ports clk]",
+])
+def test_invalid_clock_period_is_an_error(tmp_path, options):
+    xdc = tmp_path / "clk.xdc"
+    xdc.write_text(GOOD_PIN + f"create_clock {options}\n", encoding="utf-8")
+    assert [(i.rule, i.severity, i.line) for i in lint_xdc_files([xdc]).issues] == [
+        ("CLOCK_BAD_PERIOD", "error", 2)]
+
+
+@pytest.mark.parametrize("options", [
+    "-period 10 [get_ports clk]", "-period 0.5 [get_ports clk]", "-period .5 [get_ports clk]",
+    "-period 1e1 [get_ports clk]", '-period "10.0" [get_ports clk]',
+    "-period {8.000} [get_ports clk]",
+    "-period $clk_period [get_ports clk]", "-period ${p} [get_ports clk]",
+    "-period [expr 1000.0 / 100] [get_ports clk]", "-period [expr {1000.0 / $mhz}] [get_ports clk]",
+    "-name -period0 -period 10 [get_ports clk]", "[get_ports clk] -period 10",
+    "-period [get_property PERIOD [get_clocks sys]] [get_ports clk]",
+    "-period 10 -waveform {0 5} [get_ports clk]", "-period \\\n  10 [get_ports clk]",
+])
+def test_valid_clock_period_is_not_reported(tmp_path, options):
+    xdc = tmp_path / "clk.xdc"
+    xdc.write_text(GOOD_PIN + f"create_clock {options}\n", encoding="utf-8")
+    assert lint_xdc_files([xdc]).issues == []
+
+
+def test_clock_only_file_still_passes(tmp_path):
+    xdc = tmp_path / "timing.xdc"
+    xdc.write_text("create_clock -period 10 [get_ports clk]\n", encoding="utf-8")
+    assert "PASS" in format_lint_report(lint_xdc_files([xdc]))
+
+
+@pytest.mark.parametrize("text", [
     # Digilent Master XDC 的写法:整行注释,行尾再带一段说明
     "## Clock signal\n"
     "#set_property -dict { PACKAGE_PIN E3    IOSTANDARD LVCMOS33 } [get_ports { CLK100MHZ }];"
@@ -486,9 +612,10 @@ def test_missing_brace_does_not_hide_following_lines(tmp_path):
     "set_property -dict {SLEW FAST DRIVE 8} [get_ports {led[0]}]\n"
     "set_false_path -from [get_ports $rst]\n",
 ])
-def test_comments_and_unrelated_constraints_still_pass(tmp_path, text):
+def test_comments_and_unrelated_constraints_are_not_issues(tmp_path, text):
     xdc = tmp_path / "m.xdc"
-    xdc.write_text(text, encoding="utf-8")
+    pin = "set_property -dict {PACKAGE_PIN W5 IOSTANDARD LVCMOS33} [get_ports ok]\n"
+    xdc.write_text(text + pin, encoding="utf-8")
     assert "PASS" in format_lint_report(lint_xdc_files([xdc]))
 
 

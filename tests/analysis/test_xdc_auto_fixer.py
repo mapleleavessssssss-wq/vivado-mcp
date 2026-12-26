@@ -688,3 +688,14 @@ def test_empty_path_or_directory_is_skipped(path):
     rep = plan_fixes([path], board="basys3")
     assert rep.patches == []
     assert [i.rule for i in rep.skipped] == ["FILE_NOT_FOUND"]
+
+
+def test_wrong_period_and_misspelled_property_are_left_to_the_user(tmp_path):
+    """写错的地方不能自动补:再插一个 -period,或者补上默认电平,都会违背本意。"""
+    xdc = tmp_path / "wrong.xdc"
+    xdc.write_text(
+        "set_property -dict {PACKAGE_PIN W5 IOSTANDRAD LVCMOS18} [get_ports clk]\n"
+        "create_clock -period [get_ports clk]\n", encoding="utf-8")
+    report = plan_fixes([xdc], board="basys3")
+    assert report.patches == []
+    assert {i.rule for i in report.skipped} == {"PROPERTY_TYPO", "CLOCK_BAD_PERIOD"}

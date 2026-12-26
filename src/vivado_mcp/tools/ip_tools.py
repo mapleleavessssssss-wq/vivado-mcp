@@ -45,6 +45,14 @@ async def compare_xci(
     except (FileNotFoundError, ValueError) as e:
         return f"[ERROR] 文件 B 解析失败: {e}"
 
+    for side, config in (("A", config_a), ("B", config_b)):
+        if not config.params:
+            return (
+                f"[ERROR] 文件 {side} 里没有读出任何参数,无法对比: {config.file_path}\n"
+                "文件可能不完整,也可能是这个 Vivado 版本的格式不同。"
+                "请重新生成这个 IP 再试,或者打开工程后用 inspect_ip_params 查看参数。"
+            )
+
     # 对比并格式化
     result = compare_xci_configs(config_a, config_b)
     return format_xci_compare(result, show_all=show_all)
