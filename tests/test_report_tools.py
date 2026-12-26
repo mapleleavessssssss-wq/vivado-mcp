@@ -357,7 +357,7 @@ class TestGetUtilizationReportHealth:
         assert sorted(asked) == ["congestion", "modules", "power", "stage", "util"]
 
     @pytest.mark.asyncio
-    async def test_default_runs_only_one_command(self):
+    async def test_default_skips_the_slow_reports(self):
         from vivado_mcp.tools.report_tools import get_utilization_report
 
         session = AsyncMock()
@@ -365,7 +365,10 @@ class TestGetUtilizationReportHealth:
             _load_fixture("sample_report_utilization.txt"))
         with patch("vivado_mcp.tools.report_tools._require_session", return_value=session):
             out = await get_utilization_report(ctx=_mock_context())
-        assert session.execute.await_count == 1
+        # 另一条只是查打开的是哪个 run,不生成报告
+        reports = [c.args[0] for c in session.execute.await_args_list
+                   if c.args[0].startswith("report_")]
+        assert reports == ["report_utilization -return_string"]
         assert "结论" not in out
 
     @pytest.mark.asyncio

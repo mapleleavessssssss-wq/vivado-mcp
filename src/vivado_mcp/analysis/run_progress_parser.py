@@ -174,7 +174,10 @@ def format_run_progress(rp: RunProgress, phase_window: int = 5) -> str:
 
     if not rp.log_exists:
         out.append("")
-        out.append("日志:   runme.log 不存在(run 可能未启动)")
+        out.append(
+            "日志:   还没有生成。run 正在排队或刚刚启动,实现要等综合跑完才开始,稍后再查"
+            if rp.is_running() else "日志:   runme.log 不存在(run 可能未启动)"
+        )
         return "\n".join(out)
 
     age = rp.elapsed_since_last_update()

@@ -624,6 +624,62 @@ def query_check_reports(run_name: str) -> str:
     return f"set __check_run {run_name}\n" + _REPORT_CHECKS
 
 
+# 打开着设计时重新运行同一个 run,Vivado 不会重新加载,NEEDS_REFRESH 也是 0(2019.1 实测)。
+# 所以输出这个 run 自动生成的报告,由 Python 和打开的设计比较:
+#   VMCP_OPEN_REDO:<run>       正在重新运行或已经重置,打开的一定是旧设计
+#   VMCP_OPEN_TIMING:<一行>    布线后时序报告的摘要表
+#   VMCP_OPEN_NO_TIMING:<run>  已经布线,但没有这份报告,或者报告比设计还早
+#   VMCP_OPEN_CELLS:<一行>     布局后资源报告的 Primitives 表。之后做过 phys_opt 时单元数会变,不比较
+_REPORT_OPEN_RUN = """\
+catch {
+    set __open_dir [get_property DIRECTORY [get_runs $__open_run]]
+    set __open_status [string tolower [get_property STATUS [get_runs $__open_run]]]
+    set __open_dcp [list *_routed.dcp *_postroute_physopt.dcp]
+    if {[get_property IS_SYNTHESIS [get_runs $__open_run]]} { set __open_dcp [list *.dcp] }
+    set __open_dcps [glob -nocomplain -directory $__open_dir {*}$__open_dcp]
+    if {[regexp {running|queued|not started} $__open_status] && [llength $__open_dcps] == 0} {
+        puts "VMCP_OPEN_REDO:$__open_run"
+    }
+    set __made_at 0
+    foreach __f $__open_dcps {
+        if {[file mtime $__f] > $__made_at} { set __made_at [file mtime $__f] }
+    }
+    set __rpts ""
+    foreach __f [glob -nocomplain -directory $__open_dir *_timing_summary_routed.rpt \
+            *_timing_summary_postroute_physopted.rpt] {
+        if {[file mtime $__f] >= $__made_at} {
+            set __made_at [file mtime $__f]
+            set __rpts [list TIMING $__f {Design Timing Summary$} {^\\s*-?[0-9.]+\\s}]
+        }
+    }
+    if {$__rpts eq "" && ![get_property IS_SYNTHESIS [get_runs $__open_run]]
+            && ([llength $__open_dcps] > 0 || [regexp \
+                {^(route_design|phys_opt_design \\(post-route\\)|write_bitstream) complete} \
+                $__open_status])} {
+        puts "VMCP_OPEN_NO_TIMING:$__open_run"
+    }
+    if {[llength [glob -nocomplain -directory $__open_dir *physopt*.dcp]] == 0} {
+        foreach __f [glob -nocomplain -directory $__open_dir *_utilization_placed.rpt] {
+            lappend __rpts CELLS $__f {^[0-9]+\\. Primitives$} {^[0-9]+\\. (?!Primitives$)}
+        }
+    }
+    foreach {__kind __f __from __to} $__rpts {
+        set __fp [open $__f r]
+        set __on 0
+        while {[gets $__fp __line] >= 0} {
+            if {[regexp $__from $__line]} { set __on 1 }
+            if {$__on} { puts "VMCP_OPEN_$__kind:$__line"; incr __on }
+            # 摘要的数字在标题后第 6 行。没有时钟约束时没有数字,不能把整份报告都读出来
+            if {$__on && ([regexp $__to $__line] || ($__kind eq "TIMING" && $__on > 10))} {
+                set __on 0
+                if {$__kind eq "TIMING"} { break }
+            }
+        }
+        close $__fp
+    }
+}
+"""
+
 # 当前打开的设计正好是某个 run 时输出 VMCP_OPEN_RUN:<run>;自己取名的设计、DCP 不输出
 QUERY_OPEN_RUN = """\
 set __open_run ""
@@ -631,6 +687,7 @@ if {![catch {current_design -quiet} __d] && $__d ne ""
     && ![catch {get_runs -quiet $__d} __found] && $__found eq $__d} {
     set __open_run $__d
     puts "VMCP_OPEN_RUN:$__open_run"
+""" + _REPORT_OPEN_RUN + """\
 }
 """
 

@@ -92,3 +92,12 @@ def test_progress_report_label(status, label, advice):
     text = format_run_progress(parse_run_progress(raw, "impl_1"))
     assert text.startswith(f"=== impl_1 运行进度: {label} ===")
     assert advice in text
+
+
+def test_waiting_for_synthesis_is_not_called_not_started():
+    """2019.1 实测:实现等综合时状态是 Queued...,还没有 runme.log。"""
+    raw = "VMCP_RUN:status=Queued...\nVMCP_RUN:progress=0%\nVMCP_RUN:log_exists=0"
+    text = format_run_progress(parse_run_progress(raw, "impl_1"))
+    assert "未启动" not in text and "排队" in text
+    raw = raw.replace("Queued...", "Not started")
+    assert "可能未启动" in format_run_progress(parse_run_progress(raw, "impl_1"))

@@ -38,7 +38,11 @@ from vivado_mcp.analysis.timing_evidence import (
     compare_timing_baseline,
     constraint_gaps,
     format_readiness_evidence,
+    latest_timing,
+    latest_used_note,
     make_timing_evidence,
+    no_report_note,
+    old_design_note,
     other_open_run,
     other_run_note,
     physical_design_stage,
@@ -287,6 +291,10 @@ def _format_timing_result(
     report.source_stage = evidence["stage"]
     if stale := stale_note(live_stage_output):
         evidence["diagnostics"].append(stale)
+    old = old_design_note(live_stage_output, raw)
+    no_report = "" if old else no_report_note(live_stage_output)
+    if output_format == "json":
+        evidence["diagnostics"].extend(note for note in (old, no_report) if note)
     if baseline_file:
         evidence["comparison"] = compare_timing_baseline(evidence, baseline_file)
     if output_format == "json":
@@ -314,7 +322,9 @@ def _format_timing_result(
         output += f"\n基线比较: {comparison['status']}；" + "；".join(comparison["reasons"])
         if comparison["deltas"]:
             output += "\n" + json.dumps(comparison["deltas"], ensure_ascii=False)
-    return output
+    if no_report:
+        output += f"\n说明: {no_report}"
+    return f"[!] {old}\n{output}" if old else output
 
 
 @mcp.tool()
@@ -433,7 +443,13 @@ async def get_utilization_report(
                 "提示: report_utilization 需要打开综合或实现后的设计。"
             )
         report = parse_utilization(result.output)
-        return format_utilization_report(report, detail=detail)
+        old = ""
+        try:
+            opened = await session.execute(QUERY_OPEN_RUN, timeout=15.0)
+            old = old_design_note(opened.output, util_raw=result.output)
+        except Exception as e:  # 只影响提示,资源数字照常返回
+            logger.warning("查询打开的是哪个 run 失败: %s", e)
+        return (f"[!] {old}\n" if old else "") + format_utilization_report(report, detail=detail)
     except Exception as e:
         return f"[ERROR] 获取资源占用失败: {e}"
 
@@ -472,7 +488,7 @@ async def _design_health(session, detail: bool) -> str:
     if h.stage == "unknown":
         h.stage, _ = physical_design_stage(stage_output)
     h.open_run = other_open_run(stage_output, "")
-    h.stale = stale_note(stage_output)
+    h.stale = old_design_note(stage_output, util_raw=util) or stale_note(stage_output)
 
     if power := await run("power", "report_power -return_string", 180.0):
         h.power = parse_power(power)
@@ -742,6 +758,7 @@ async def get_pre_commit_summary(
 
     # 2. 时序
     timing = None
+    timing_raw = ""
     stage = "unknown"
     gaps: list[str] = []
     try:
@@ -749,6 +766,7 @@ async def get_pre_commit_summary(
             "report_timing_summary -return_string", timeout=60.0
         )
         if not tr.is_error:
+            timing_raw = tr.output
             timing = parse_timing_summary(tr.output)
             gaps = constraint_gaps(tr.output)
             stage, _ = report_context(tr.output)
@@ -779,11 +797,13 @@ async def get_pre_commit_summary(
 
     # 3. 资源
     util = None
+    ur_raw = ""
     try:
         ur = await session.execute(
             "report_utilization -return_string", timeout=60.0
         )
         if not ur.is_error:
+            ur_raw = ur.output
             util = parse_utilization(ur.output)
             if util.parse_error:
                 # 格式不识别或缺行:不能静默跳过(会假 READY),
@@ -799,7 +819,7 @@ async def get_pre_commit_summary(
 
     # 4. CW 计数
     errs, cws, warns = -1, -1, -1
-    stale = other = ""
+    stale = other = old = latest = no_report = ""
     checks: list[CheckReport] = []
     try:
         cr = await session.execute(
@@ -811,6 +831,9 @@ async def get_pre_commit_summary(
             checks = parse_check_reports(cr.output)
         stale = stale_note(cr.output)
         other = other_open_run(cr.output, impl_run)
+        old = old_design_note(cr.output, timing_raw, ur_raw)
+        latest = latest_timing(cr.output) if old and not other else ""
+        no_report = "" if old else no_report_note(cr.output, impl_run)
         if not cr.is_error:
             errs, cws, warns = parse_diag_counts(cr.output)
             if errs < 0 or cws < 0:
@@ -824,6 +847,9 @@ async def get_pre_commit_summary(
     # 门禁判定
     verdict = "READY"
     problems: list[str] = []
+    # 打开的是旧设计时用最新报告里的数字;读不到就仍用旧的,看到违例不能放过
+    if latest:
+        timing, stage = parse_timing_summary(latest), "post-route"
     # 打开的是另一个 run 时,它的违例不能算到 impl_run 头上
     foreign = bool(other) and run_status.is_routed(impl_status)
     violated = timing is not None and timing.summary.timing_met is False and not foreign
@@ -833,6 +859,8 @@ async def get_pre_commit_summary(
         problems.append(stale)
     if foreign:
         problems.append(other_run_note(other, impl_run))
+    if old:
+        problems.append(latest_used_note(impl_run) if latest else old)
     if errs > 0:
         problems.append(f"{errs} 条 ERROR")
     if cws > 0:
@@ -872,13 +900,16 @@ async def get_pre_commit_summary(
     if timing:
         s = timing.summary
         met = "✅" if s.timing_met else "❌"
+        source = other or (f"{impl_run} 最新的报告" if latest else "旧设计" if old else "")
         out.append(
-            f"- 时序({stage}{f', 来自 {other}' if other else ''}) {met}: "
+            f"- 时序({stage}{f', 来自 {source}' if source else ''}) {met}: "
             f"WNS `{s.wns:+.3f} ns`, WHS `{s.whs:+.3f} ns`, "
             f"失败端点 `{s.failing_endpoints}/{s.total_endpoints}`"
             + (f", hold 失败端点 `{s.hold_failing_endpoints}/{s.hold_total_endpoints}`"
                if s.hold_failing_endpoints else "")
         )
+    if no_report:
+        out.append(f"- 说明: {no_report}")
     if util and util.resources:
         # 挑最关心的几种;同一资源在 7 系列 / UltraScale / Versal 上名称不同
         core = {r.name: r for r in util.resources}

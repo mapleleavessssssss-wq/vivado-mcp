@@ -1,9 +1,12 @@
 """报告里的数字属于哪个 run、是不是旧结果。用 Python 自带的 Tcl 真正执行查询脚本。"""
 
+import json
+import os
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from vivado_mcp.tcl_scripts import QUERY_OPEN_RUN
 from vivado_mcp.tools import flow_tools, report_tools
 from vivado_mcp.vivado.tcl_utils import TclResult
 
@@ -67,6 +70,7 @@ MET = _TIMING.format(row="0.1 0 0 150 0.1 0 0 150 0.2 0 0 2")
 SETUP_FAIL = _TIMING.format(row="-0.3 -9 30 150 0.1 0 0 150 0.2 0 0 2")
 HOLD_FAIL = _TIMING.format(row="0.1 0 0 150 -0.1 -3 40 150 0.2 0 0 2")
 PULSE_FAIL = _TIMING.format(row="0.1 0 0 150 0.1 0 0 150 -0.2 -0.2 1 2")
+NO_DATA = _TIMING.format(row="NA NA NA NA NA NA NA NA NA NA NA NA")
 ROUTED = "route_design Complete!"
 
 
@@ -74,7 +78,7 @@ ROUTED = "route_design Complete!"
 def vivado(tmp_path):
     """返回一个函数:按给定的工程状态建立会话,查询脚本由真实的 Tcl 执行。"""
     def make(*, impl_1=ROUTED, impl_2=ROUTED, active="impl_1", open_design="impl_1",
-             stale="", timing=MET, log="INFO: ok\n", after_launch=None):
+             stale="", timing=MET, util="", log="INFO: ok\n", after_launch=None):
         for run in ("impl_1", "impl_2"):
             (tmp_path / run).mkdir(exist_ok=True)
             (tmp_path / run / "runme.log").write_text(log, encoding="utf-8")
@@ -92,6 +96,8 @@ def vivado(tmp_path):
             if command.startswith("report_timing_summary"):
                 return TclResult(timing, 0, False)
             if command.startswith("report_utilization"):
+                return TclResult("" if "-hier" in command else util, 0, False)
+            if command.startswith(("report_power", "report_design_analysis")):
                 return TclResult("", 0, False)
             tcl.setvar("out", "")
             if command.startswith("launch_runs") and after_launch:
@@ -120,6 +126,10 @@ async def _commit(session, **kwargs):
     return await _call(report_tools, "get_pre_commit_summary", session, **kwargs)
 
 
+async def _util(session, **kwargs):
+    return await _call(report_tools, "get_utilization_report", session, **kwargs)
+
+
 async def _timing(session, **kwargs):
     return await _call(report_tools, "get_timing_report", session, **kwargs)
 
@@ -144,6 +154,166 @@ class TestStaleResults:
                      await _timing(vivado(stale=stale))):
             assert "过期" not in text
         assert "READY" in await _ready(vivado(stale=stale))
+
+
+def _run_reports(tmp_path, timing=MET, flops=65):
+    """run 目录里 Vivado 自动生成的报告,格式取自 2019.1。"""
+    folder = tmp_path / "impl_1"
+    folder.mkdir(exist_ok=True)
+    (folder / "top_routed.dcp").write_text("")
+    # 真实报告的数字行前面有空格
+    (folder / "top_timing_summary_routed.rpt").write_text(timing)
+    (folder / "top_utilization_placed.rpt").write_text(UTIL.format(flops=flops))
+
+
+UTIL = """8. Primitives
+9. Black Boxes
+
+1. Slice Logic
+--------------
+| Slice LUTs | 1 | 0 | 17600 | 0.01 |
+
+8. Primitives
+-------------
+| Ref Name | Used | Functional Category |
+| FDRE     |   {flops} |        Flop & Latch |
+| IBUF     |    1 |                  IO |
+
+9. Black Boxes
+--------------
+| Ref Name | Used |
+"""
+
+
+@pytest.mark.asyncio
+class TestOldDesignStillOpen:
+    """2019.1 实测:重新运行后,打开着的旧设计不会更新,NEEDS_REFRESH 却是 0。"""
+
+    async def test_old_numbers_are_not_reported_as_new(self, vivado, tmp_path):
+        _run_reports(tmp_path, SETUP_FAIL)
+        for text in (await _timing(vivado()), await _timing(vivado(), output_format="json")):
+            assert "不是最新结果" in text and "open_run impl_1" in text
+        # 这两个已经换成最新的时序,不能再说这些数字不是最新的
+        for text in (await _ready(vivado()), await _commit(vivado())):
+            assert "不是最新结果" not in text and "open_run impl_1" in text
+            assert "时序已换成 impl_1 最新报告里的数字" in text and "资源" in text
+        assert "WARN" in await _ready(vivado()) and "[READY]" not in await _commit(vivado())
+        assert (await _timing(vivado())).startswith("[!]")
+
+    @pytest.mark.parametrize("shown,latest,blocked,wns", [
+        (MET, SETUP_FAIL, True, "-0.300"),  # 旧的通过,新的违例
+        (SETUP_FAIL, MET, False, "+0.100"),  # 旧的违例,新的通过
+        (HOLD_FAIL, SETUP_FAIL, True, "-0.300"),  # 都违例
+        (MET, "", False, "+0.100"),  # 读不到最新的摘要
+        (SETUP_FAIL, "", True, "-0.300"),
+        (MET, NO_DATA, False, "+0.100"),
+        (NO_DATA, SETUP_FAIL, True, "-0.300"),  # 旧设计还没有时序约束
+    ])
+    async def test_latest_report_decides(self, vivado, tmp_path, shown, latest, blocked, wns):
+        _run_reports(tmp_path, latest or MET)
+        if not latest:  # 只能从单元数量看出是旧设计
+            (tmp_path / "impl_1" / "top_timing_summary_routed.rpt").unlink()
+        util = UTIL.format(flops=9)
+        texts = [await _commit(vivado(timing=shown, util=util))]
+        if latest:  # 烧板前检查不查资源
+            texts.append(await _ready(vivado(timing=shown)))
+        for text in texts:
+            assert ("BLOCK" in text) is blocked
+            replaced = "150" in latest
+            assert "READY" not in text and wns in text
+            assert ("不是最新结果" in text) is not replaced
+            assert ("时序已换成 impl_1 最新报告里的数字" in text) is replaced
+            assert ("来自 impl_1 最新的报告" in text) is replaced
+
+    @pytest.mark.parametrize("timing", [MET, SETUP_FAIL])
+    async def test_redone_run_without_a_report(self, vivado, timing):
+        """正在重跑,没有最新的摘要:看到违例仍要阻塞。"""
+        text = await _commit(vivado(impl_1="Running route_design...", timing=timing))
+        assert ("BLOCK" in text) is (timing == SETUP_FAIL)
+        assert "READY" not in text and "以前的设计" in text
+
+    @pytest.mark.parametrize("timing,verdict", [(MET, "READY"), (SETUP_FAIL, "BLOCK")])
+    async def test_no_report_is_explained_without_changing_the_verdict(
+            self, vivado, tmp_path, timing, verdict):
+        """有人一直关着自动报告,不能每次都警告。"""
+        _run_reports(tmp_path)
+        report = tmp_path / "impl_1" / "top_timing_summary_routed.rpt"
+        texts = [await _ready(vivado(timing=timing)), await _commit(vivado(timing=timing))]
+        assert not any("没有找到自动生成的时序报告" in text for text in texts)
+        verdicts = [text.splitlines()[0] for text in texts]
+        report.unlink()
+        texts = [await _ready(vivado(timing=timing)), await _commit(vivado(timing=timing))]
+        for text in texts:
+            assert text.count("没有找到自动生成的时序报告") == 1 and "open_run impl_1" in text
+            assert verdict in text.splitlines()[0]
+        if timing == MET:
+            assert [text.splitlines()[0] for text in texts] == verdicts
+
+    @pytest.mark.parametrize("timing,status", [(MET, "PASS"), (SETUP_FAIL, "FAIL")])
+    async def test_timing_report_explains_the_missing_report(
+            self, vivado, tmp_path, timing, status):
+        text = await _timing(vivado(timing=timing))
+        assert text.count("没有找到自动生成的时序报告") == 1 and status in text.splitlines()[0]
+        data = json.loads(await _timing(vivado(timing=timing), output_format="json"))
+        assert sum("没有找到自动生成的时序报告" in d for d in data["diagnostics"]) == 1
+        _run_reports(tmp_path, timing)
+        assert "没有找到" not in await _timing(vivado(timing=timing))
+        found = json.loads(await _timing(vivado(timing=timing), output_format="json"))
+        assert found["verdict"] == data["verdict"]
+
+    @pytest.mark.parametrize("state", [
+        {"impl_1": "place_design Complete!"},  # 还没有布线
+        {"open_design": "synth_1"}, {"open_design": "my_checkpoint"}, {"open_design": ""},
+    ])
+    async def test_missing_report_is_only_mentioned_for_the_open_routed_run(self, vivado, state):
+        for text in (await _ready(vivado(**state)), await _commit(vivado(**state)),
+                     await _timing(vivado(**state))):
+            assert "没有找到自动生成的时序报告" not in text
+
+    @pytest.mark.parametrize("report", [MET, NO_DATA, NO_DATA.replace("NA", "")])
+    async def test_only_the_summary_of_a_long_report_is_read(self, vivado, tmp_path, report):
+        """没有时钟约束时摘要里没有数字,以前会把后面整份报告都输出来,大工程有上万行。"""
+        _run_reports(tmp_path, report + "| Clock Summary\n" + "path detail\n" * 5000)
+        output = (await vivado().execute(QUERY_OPEN_RUN)).output
+        lines = [ln for ln in output.splitlines() if ln.startswith("VMCP_OPEN_TIMING:")]
+        assert "Design Timing Summary" in lines[0]
+        assert len(lines) <= 10  # 真实报告的数字在第 7 行
+
+    async def test_report_before_post_route_phys_opt_is_not_the_latest(self, vivado, tmp_path):
+        """布线后又做了 phys_opt,却只有布线时的报告:数字不同不说明打开的是旧设计。"""
+        _run_reports(tmp_path, SETUP_FAIL)
+        folder = tmp_path / "impl_1"
+        (folder / "top_postroute_physopt.dcp").write_text("")
+        os.utime(folder / "top_timing_summary_routed.rpt", (1, 1))
+        os.utime(folder / "top_routed.dcp", (1, 1))
+        text = await _ready(vivado())
+        assert "READY" in text and "没有找到自动生成的时序报告" in text
+
+    async def test_same_numbers_are_fine(self, vivado, tmp_path):
+        _run_reports(tmp_path)
+        for text in (await _ready(vivado()), await _commit(vivado()), await _timing(vivado()),
+                     await _util(vivado(util=UTIL.format(flops=65)))):
+            assert "最新结果" not in text
+        assert "READY" in await _ready(vivado())
+
+    @pytest.mark.parametrize("health", [False, True])
+    async def test_utilization_of_the_old_design(self, vivado, tmp_path, health):
+        _run_reports(tmp_path)
+        text = await _util(vivado(util=UTIL.format(flops=9)), health=health)
+        assert "不是最新结果" in text
+
+    async def test_phys_opt_changes_cells_without_being_old(self, vivado, tmp_path):
+        _run_reports(tmp_path)
+        (tmp_path / "impl_1" / "top_physopt.dcp").write_text("")
+        assert "最新结果" not in await _util(vivado(util=UTIL.format(flops=70)))
+
+    @pytest.mark.parametrize("status", ["Queued...", "Running place_design...", "Not started"])
+    async def test_run_is_being_redone(self, vivado, status):
+        assert "以前的设计" in await _timing(vivado(impl_1=status))
+
+    async def test_bitstream_step_keeps_the_open_design_valid(self, vivado, tmp_path):
+        _run_reports(tmp_path)
+        assert "旧结果" not in await _timing(vivado(impl_1="Running write_bitstream..."))
 
 
 @pytest.mark.asyncio

@@ -324,6 +324,70 @@ def other_open_run(raw: str, impl_run: str) -> str:
     return m.group(1) if m and m.group(1) != impl_run else ""
 
 
+def _primitives(report: str) -> dict[str, str]:
+    """资源报告 Primitives 表里每种单元的数量。"""
+    table = re.split(r"^\d+\. Primitives\s*$", report, flags=re.M)[-1]
+    table = re.split(r"^\d+\. ", table, flags=re.M)[0]
+    return dict(re.findall(r"^\|\s*(\w+)\s*\|\s*(\d+)\s*\|", table, re.M))
+
+
+def latest_timing(open_raw: str) -> str:
+    """run 目录里最新的时序摘要,可以代替旧设计的数字;没有或读不全时返回空字符串。
+
+    ``open_raw`` 是 QUERY_OPEN_RUN 的输出。
+    """
+    text = "\n".join(re.findall(r"^VMCP_OPEN_TIMING:(.*)$", open_raw, re.M))
+    metrics, status, _ = summary_metrics(text)
+    verdict = evidence_verdict(metrics, status, "post-route")["status"]
+    return text if verdict in ("violated", "met_observed_checks") else ""
+
+
+def old_design_note(open_raw: str, timing_raw: str = "", util_raw: str = "") -> str:
+    """打开的是重新运行之前的旧设计时的提示;看不出来时返回空字符串。
+
+    ``open_raw`` 是 QUERY_OPEN_RUN 的输出,另外两个是打开的设计现在的报告。
+    """
+    def lines(kind: str) -> str:
+        return "\n".join(re.findall(rf"^VMCP_OPEN_{kind}:(.*)$", open_raw, re.M))
+
+    m = re.search(r"^VMCP_OPEN_RUN:(\S+)", open_raw, re.M)
+    if not m:
+        return ""
+    run = m.group(1)
+    if lines("REDO"):
+        return (f"{run} 正在重新运行或已被重置,现在打开的还是以前的设计,这些数字来自旧结果;"
+                f"请等它跑完,再 run_tcl('open_run {run}') 重新打开")
+    latest, _, _ = summary_metrics(lines("TIMING"))
+    shown, status, _ = summary_metrics(timing_raw)
+    cells, shown_cells = _primitives(lines("CELLS")), _primitives(util_raw)
+    if (lines("TIMING") and status not in ("unrecognized", "invalid") and latest != shown) or (
+            cells and shown_cells and cells != shown_cells):
+        return (f"打开的设计和 {run} 最新的报告对不上,这些数字不是最新结果:"
+                f"可能重新运行后没有重新打开,或者打开后改过;"
+                f"请先 run_tcl('open_run {run}') 重新打开再查(没有保存的改动会丢失)")
+    return ""
+
+
+def latest_used_note(run: str) -> str:
+    """打开的是旧设计,但时序已经换成最新报告里的数字时,代替 old_design_note 的提示。"""
+    return (f"打开的设计和 {run} 最新的报告对不上,可能是重新运行之前的旧设计,或者打开后改过。"
+            f"这里的时序已换成 {run} 最新报告里的数字,其他从打开的设计读出的数字(例如资源)"
+            f"仍是旧的;请先 run_tcl('open_run {run}') 重新打开再查(没有保存的改动会丢失)")
+
+
+def no_report_note(open_raw: str, impl_run: str = "") -> str:
+    """没有最新的时序报告可以对照时的说明。只是说明,不影响结论:有人一直关着自动报告。
+
+    ``impl_run`` 留空时说明当前打开的 run。
+    """
+    m = re.search(r"^VMCP_OPEN_NO_TIMING:(\S+)", open_raw, re.M)
+    if not m or impl_run not in ("", m.group(1)):
+        return ""
+    impl_run = m.group(1)
+    return (f"没有找到自动生成的时序报告,不能确认打开的是不是最新结果;"
+            f"如果重新运行过 {impl_run},请先 run_tcl('open_run {impl_run}') 重新打开设计")
+
+
 def other_run_note(other: str, impl_run: str) -> str:
     return (
         f"当前打开的是 {other},时序数字属于 {other},不是 {impl_run};"
@@ -404,15 +468,22 @@ def format_readiness_evidence(
     foreign = bool(other) and run_status.is_routed(status)
     if foreign:
         warnings.append(other_run_note(other, impl_run))
+    old = old_design_note(pre_raw, timing_raw or "")
+    # 打开的是旧设计时用最新报告里的数字;读不到就仍用旧的,看到违例不能放过
+    latest = latest_timing(pre_raw) if old and not foreign else ""
+    if old:
+        warnings.append(latest_used_note(impl_run) if latest else old)
     if timing_raw is None:
         warnings.append(f"未能读取时序摘要: {timing_error_message}")
         diagnostics.append(f"check_bitstream_readiness 时序查询失败: {timing_error_message}")
         degraded = True
     else:
-        metrics, parse_status, parse_diagnostics = summary_metrics(timing_raw)
+        metrics, parse_status, parse_diagnostics = summary_metrics(latest or timing_raw)
         stage, context = report_context(timing_raw)
         if stage == "unknown":
             stage, _ = physical_design_stage(pre_raw)
+        if latest:  # 只有布线后才会生成这份报告
+            stage = "post-route"
         verdict = evidence_verdict(metrics, parse_status, stage)
         # 打开的是另一个 run 时,它的违例不能算到 impl_run 头上
         if verdict["status"] == "violated" and not foreign:
@@ -464,7 +535,10 @@ def format_readiness_evidence(
            f"CRITICAL WARNING: {cw_count if cw_count >= 0 else '无法读取'}",
            "范围: 不代替约束覆盖、CDC、供电/引脚及硬件功能验证。"]
     if timing_line:
-        out.extend([f"时序摘要({other}):" if other else "时序摘要:", timing_line])
+        source = other or (f"来自 {impl_run} 最新的报告" if latest else "旧设计" if old else "")
+        out.extend([f"时序摘要({source}):" if source else "时序摘要:", timing_line])
+    if not old and (note := no_report_note(pre_raw, impl_run)):
+        out.append(f"说明: {note}")
     out.extend(format_check_reports(checks, impl_run, pre_raw))
     for title, marker, messages in (("阻塞问题:", "X", blockers), ("风险提示:", "!", warnings)):
         if messages:
@@ -476,8 +550,8 @@ def format_readiness_evidence(
     steps = _next_steps(impl_run, status, cw_count, timing_failed)
     if kinds := [c.kind for c in checks if c.headline and not c.old_note]:
         steps.append(f"按上面 {'、'.join(kinds)} 里的处理办法修改,再重新运行实现")
-    if old := [c.kind for c in checks if c.old_note]:
-        steps.append(f"用上面给出的命令重新生成 {'、'.join(old)} 报告,再查一次")
+    if outdated := [c.kind for c in checks if c.old_note]:
+        steps.append(f"用上面给出的命令重新生成 {'、'.join(outdated)} 报告,再查一次")
     if steps:
         out.extend(["", "下一步:"])
         out.extend(f"  {n}. {step}" for n, step in enumerate(steps, 1))
