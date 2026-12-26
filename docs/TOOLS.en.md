@@ -166,7 +166,7 @@ Exporting never overwrites files you have changed. Identical files are skipped, 
 | `vivado-mcp version` | Prints the version. `vivado-mcp --version` works too |
 | `vivado-mcp serve` | Starts the MCP server. Your client normally does this for you. Same as `python -m vivado_mcp` |
 
-`path` is a Vivado version directory or the Vivado executable, such as `D:/Xilinx/Vivado/2019.1`. If you leave it out, `VIVADO_PATH`, the system `PATH` and the default installation directories are searched in that order. If the default directories hold several versions, the newest is used. Before it searches `PATH`, `doctor` also looks at the path in your assistant's configuration.
+`path` is a Vivado version directory or the Vivado executable, such as `D:/Xilinx/Vivado/2019.1`. If you leave it out, `VIVADO_PATH`, the path in your assistant's configuration, the system `PATH` and the default installation directories are searched in that order. If the default directories hold several versions, the newest is used.
 
 If you leave out `--port`, the port you installed with before is kept. The first installation uses 9999.
 

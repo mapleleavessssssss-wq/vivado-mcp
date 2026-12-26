@@ -154,8 +154,16 @@ def _resolve_init_tcl(vivado_path: str | None) -> Path:
 
     Vivado 安装路径为 ``.../Vivado/<ver>/bin/vivado.bat``，
     ``init.tcl`` 在 ``.../Vivado/<ver>/scripts/Vivado_init.tcl``。
+
+    没有给出路径时和 ``doctor`` 选同一个：``VIVADO_PATH``、AI 助手配置里的路径、自动查找。
+    少了中间这一步，装了多个版本时会改到最新的版本，而 AI 助手用的是另一个。
     """
-    exe = Path(find_vivado(_explicit_executable(vivado_path))).resolve()
+    executable = _explicit_executable(vivado_path)
+    if executable is None and not executable_from_setting(os.environ.get("VIVADO_PATH", "")):
+        from vivado_mcp.doctor import _configured_vivado  # doctor 导入了本模块
+
+        executable = _configured_vivado(Path.home())
+    exe = Path(find_vivado(executable)).resolve()
     # exe 形如 D:/Xilinx/Vivado/2019.1/bin/vivado.bat
     # 目标 init.tcl: D:/Xilinx/Vivado/2019.1/scripts/Vivado_init.tcl
     vivado_root = exe.parent.parent

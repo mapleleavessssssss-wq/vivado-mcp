@@ -253,23 +253,46 @@ def _configured_vivado(home: Path) -> str | None:
     return None
 
 
-def _inaccessible_config(check_id: str, client: str, path: Path) -> DoctorCheck | None:
+def _unreadable_action(path: Path, exc: OSError) -> str:
+    """文件读不到时怎么办。文件本身没有错，不能叫用户去改内容。"""
+    if getattr(exc, "winerror", None) == 448:
+        return (
+            f"{path} 所在的目录是一个链接，Windows 不允许这次登录访问它，从 SSH 远程运行时会这样。"
+            "请在那台电脑自己的终端里再运行一次 vivado-mcp doctor，不需要修改这个文件"
+        )
+    return f"确认当前用户有权限读取 {path}，再检查一次，不需要修改文件内容"
+
+
+def _unreadable_config(check_id: str, path: Path, exc: OSError) -> DoctorCheck:
+    """读不到不等于配置有错，所以算“未检查”。"""
+    return _check(
+        check_id,
+        "degraded",
+        f"读不到配置文件，不知道有没有配置好：{exc}",
+        proposed_action=_unreadable_action(path, exc),
+        path=str(path),
+    )
+
+
+def _inaccessible_config(check_id: str, path: Path) -> DoctorCheck | None:
     """配置路径无法访问时返回诊断项，能访问（包括不存在）时返回 ``None``。
 
-    ``Path.is_file()`` 只吞“不存在”类错误；权限不足、Windows 不受信任的装入点等
-    会直接抛 OSError，不能让一项配置中断整份诊断。
+    不用 ``Path.is_file()``：权限不足、Windows 不受信任的装入点等错误，
+    有的 Python 版本会抛 OSError，有的会当成文件不存在。
     """
     try:
-        path.is_file()
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return None
     except OSError as exc:
-        return _check(check_id, "critical", f"{client} 配置无法访问：{exc}", path=str(path))
+        return _unreadable_config(check_id, path, exc)
     return None
 
 
 def _check_claude_config(path: Path, vivado_path: str | None) -> DoctorCheck:
     check_id = "mcp_claude_code"
     action = f"运行 {_FIX_COMMAND}，会在 {path} 里添加 vivado-mcp"
-    inaccessible = _inaccessible_config(check_id, "Claude Code", path)
+    inaccessible = _inaccessible_config(check_id, path)
     if inaccessible is not None:
         return inaccessible
     if not path.is_file():
@@ -283,11 +306,13 @@ def _check_claude_config(path: Path, vivado_path: str | None) -> DoctorCheck:
         )
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except OSError as exc:
+        return _unreadable_config(check_id, path, exc)
+    except (UnicodeError, json.JSONDecodeError) as exc:
         return _check(
             check_id,
             "critical",
-            f"配置文件读取失败：{exc}",
+            f"配置文件内容有错误：{exc}",
             path=str(path),
         )
     if not isinstance(data, dict):
@@ -347,7 +372,7 @@ def _check_codex_config(path: Path, vivado_path: str | None) -> DoctorCheck:
             proposed_action="使用 Python 3.11+ 运行 doctor",
             path=str(path),
         )
-    inaccessible = _inaccessible_config(check_id, "Codex", path)
+    inaccessible = _inaccessible_config(check_id, path)
     if inaccessible is not None:
         return inaccessible
     if not path.is_file():
@@ -361,11 +386,13 @@ def _check_codex_config(path: Path, vivado_path: str | None) -> DoctorCheck:
         )
     try:
         data = tomllib.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, *_TOML_DECODE_ERRORS) as exc:
+    except OSError as exc:
+        return _unreadable_config(check_id, path, exc)
+    except (UnicodeError, *_TOML_DECODE_ERRORS) as exc:
         return _check(
             check_id,
             "critical",
-            f"配置文件读取失败：{exc}",
+            f"配置文件内容有错误：{exc}",
             path=str(path),
         )
     servers = data.get("mcp_servers")
@@ -691,14 +718,14 @@ def _collect_checks(
                         path=str(init_tcl),
                     )
                 )
-        except (OSError, UnicodeError) as exc:
+        except OSError as exc:
             port = port or DEFAULT_PORT
             checks.append(
                 _check(
                     "vivado_init_tcl",
                     "critical",
                     f"无法读取 {init_tcl}：{exc}",
-                    proposed_action="检查这个文件的读取权限",
+                    proposed_action=_unreadable_action(init_tcl, exc),
                     path=str(init_tcl),
                 )
             )

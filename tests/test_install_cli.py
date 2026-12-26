@@ -417,12 +417,51 @@ def test_version_directory_is_accepted(vivado, tmp_path, monkeypatch):
         assert (_BEGIN_MARK in init_tcl.read_text(encoding="utf-8")) == (command != ["uninstall"])
 
 
-def test_uninstall_without_vivado_is_an_error(monkeypatch, capsys):
+@pytest.mark.parametrize("env", [None, "D:/不存在/2018.3"])
+def test_client_config_decides_which_version_is_changed(vivado, tmp_path, monkeypatch, env):
+    """不写路径时要改 AI 助手在用的版本。以前会改最新的版本，还说已经设置好。"""
+    exe, init_tcl = vivado
+    newest = tmp_path / "Xilinx" / "Vivado" / "2023.1"
+    (newest / "bin").mkdir(parents=True)
+    (newest / "bin" / "vivado.bat").write_text("", encoding="utf-8")
+    monkeypatch.setattr(
+        "vivado_mcp.config.find_installed_vivado", lambda: str(newest / "bin" / "vivado.bat")
+    )
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".claude.json").write_text(
+        json.dumps({"mcpServers": {"vivado": {"command": "vivado-mcp",
+                                              "env": {"VIVADO_PATH": exe}}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.delenv("VIVADO_PATH", raising=False)
+    if env:
+        monkeypatch.setenv("VIVADO_PATH", env)
+
+    install(port=9998)
+    assert "set ::VMCP_PORT_PREF 9998\n" in init_tcl.read_text(encoding="utf-8")
+    assert not (newest / "scripts").exists()
+
+    uninstall()
+    assert _BEGIN_MARK not in init_tcl.read_text(encoding="utf-8")
+
+
+def test_environment_variable_wins_over_client_config(vivado, tmp_path, monkeypatch):
+    exe, init_tcl = vivado
+    monkeypatch.setenv("VIVADO_PATH", exe)
+    monkeypatch.setattr("vivado_mcp.doctor._configured_vivado", lambda home: "/other/bin/vivado")
+    install()
+    assert _BEGIN_MARK in init_tcl.read_text(encoding="utf-8")
+
+
+def test_uninstall_without_vivado_is_an_error(monkeypatch, capsys, tmp_path):
     """以前说“无需操作”并返回 0，而启动脚本里的改动其实还在。"""
     def missing(path=None):
         raise FileNotFoundError("x")
 
     monkeypatch.setattr("vivado_mcp.install.find_vivado", missing)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
     code, _ = _run_cli(monkeypatch, "utf-8", "uninstall")
     assert code == 1
     assert "没有修改任何文件" in capsys.readouterr().err

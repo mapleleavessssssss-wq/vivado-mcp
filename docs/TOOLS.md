@@ -166,7 +166,7 @@ vivado-mcp skills export ./fpga-skills --skill vivado-cdc-audit
 | `vivado-mcp version` | 显示版本号。也可以写 `vivado-mcp --version` |
 | `vivado-mcp serve` | 启动 MCP 服务。一般由客户端自动运行，与 `python -m vivado_mcp` 相同 |
 
-`path` 可以写 Vivado 的版本目录或可执行文件，例如 `D:/Xilinx/Vivado/2019.1`。省略时依次查找环境变量 `VIVADO_PATH`、系统 `PATH` 和默认安装目录，默认目录里有多个版本时用最新的。`doctor` 在查找 `PATH` 之前，还会先看 AI 助手配置里写的路径。
+`path` 可以写 Vivado 的版本目录或可执行文件，例如 `D:/Xilinx/Vivado/2019.1`。省略时依次查找环境变量 `VIVADO_PATH`、AI 助手配置里写的路径、系统 `PATH` 和默认安装目录，默认目录里有多个版本时用最新的。
 
 `--port` 省略时沿用之前安装的端口，第一次安装用 9999。
 

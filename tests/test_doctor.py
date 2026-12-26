@@ -227,6 +227,18 @@ def test_fix_refuses_invalid_existing_entries(monkeypatch, tmp_path):
     assert claude.read_text(encoding="utf-8") == original
 
 
+def _block(monkeypatch, name: str, error: OSError) -> None:
+    """让名为 ``name`` 的文件读不到。"""
+    # Python 3.14 的 is_file() 不经过 Path.stat，所以两个都要换掉
+    for method in ("stat", "read_text"):
+        def blocked(self, *args, _real=getattr(Path, method), **kwargs):
+            if self.name == name:
+                raise error
+            return _real(self, *args, **kwargs)
+
+        monkeypatch.setattr(Path, method, blocked)
+
+
 @pytest.mark.skipif(doctor.tomllib is None, reason="Python 环境没有结构化 TOML 解析器")
 @pytest.mark.parametrize(
     ("check_id", "blocked"),
@@ -238,20 +250,13 @@ def test_inaccessible_client_config_does_not_abort_doctor(
     """实机遇到过 ~/.codex 是不受信任的装入点（WinError 448），doctor 整个退出。"""
     exe, _ = _fake_vivado(tmp_path)
     _patch_runtime(monkeypatch, tmp_path, probe=False)
-    real_is_file = Path.is_file
-
-    def is_file(self, *args, **kwargs):
-        if self.name == blocked:
-            raise OSError("untrusted mount point")
-        return real_is_file(self, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "is_file", is_file)
+    _block(monkeypatch, blocked, OSError("untrusted mount point"))
 
     report = doctor.run_doctor(str(exe), fix=True, home=tmp_path / "home")
     checks = {item.id: item for item in report.checks}
 
     assert len(checks) == 7
-    assert checks[check_id].status == "critical"
+    assert checks[check_id].status == "degraded"
     assert "untrusted mount point" in checks[check_id].message
     assert check_id not in {item.id for item in report.fixes}
 
@@ -695,3 +700,48 @@ def test_broken_config_file_is_named_and_left_alone(setup, check_id):
 def test_only_active_code_counts_as_another_product(content, vendor):
     """卸载后留下的说明只是注释,不会占用端口。"""
     assert doctor._has_other_vendor_injection(content) == vendor
+
+
+@pytest.mark.skipif(doctor.tomllib is None, reason="Python 环境没有结构化 TOML 解析器")
+@pytest.mark.parametrize("check_id", CONFIGS)
+@pytest.mark.parametrize("winerror", [448, None])
+def test_unreadable_config_is_not_called_wrong(setup, monkeypatch, check_id, winerror):
+    """从 SSH 运行时读不到目录链接里的配置。文件没有错，不能叫用户去改。"""
+    exe, home = setup
+    doctor.run_doctor(str(exe), fix=True, home=home)
+    error = PermissionError(13, "Permission denied")
+    if winerror:
+        error = OSError(22, "无法遍历该路径，因为它包含不受信任的装入点")
+        error.winerror = winerror
+    _block(monkeypatch, Path(CONFIGS[check_id]).name, error)
+
+    report = doctor.run_doctor(str(exe), home=home)
+    check = _by_id(report)[check_id]
+    text = doctor.format_report(report)
+    assert check.status == "degraded" and "读不到" in check.message
+    assert "改正" not in text
+    assert ("自己的终端" if winerror else "权限") in check.proposed_action
+    # 别的都正常：没有发现问题，但也不能说全部检查过了
+    assert (report.overall_status, report.exit_code) == ("warning", 1)
+    assert "问题需要处理" not in text and "没能检查" in text.splitlines()[-1]
+
+
+@pytest.mark.skipif(doctor.tomllib is None, reason="Python 环境没有结构化 TOML 解析器")
+@pytest.mark.parametrize("check_id", CONFIGS)
+def test_broken_config_still_asks_to_correct_it(setup, check_id):
+    exe, home = setup
+    (home / CONFIGS[check_id]).write_text("[[[", encoding="utf-8")
+    report = doctor.run_doctor(str(exe), home=home)
+    check = _by_id(report)[check_id]
+    assert check.status == "critical" and "内容有错误" in check.message
+    assert "改正错误" in check.proposed_action
+    assert report.exit_code == 2
+
+
+def test_unreadable_startup_script_uses_the_same_advice(setup, monkeypatch):
+    exe, home = setup
+    error = OSError(22, "不受信任的装入点")
+    error.winerror = 448
+    _block(monkeypatch, "Vivado_init.tcl", error)
+    check = _by_id(doctor.run_doctor(str(exe), home=home))["vivado_init_tcl"]
+    assert check.status == "critical" and "自己的终端" in check.proposed_action
